@@ -501,7 +501,7 @@ function skillRef(summary: ClientSkillSummary): SkillRef {
 // ---------------------------------------------------------------------------
 
 /** 安装对话框的来源模式与 Tab 文案。 */
-const INSTALL_MODE = { upload: "上传", library: "预置", url: "URL" } as const;
+const INSTALL_MODE = { library: "预置", upload: "上传", url: "URL" } as const;
 type InstallMode = keyof typeof INSTALL_MODE;
 
 /**
@@ -522,7 +522,7 @@ function InstallDialog({
   /** 仅刷新列表、不关闭对话框（批量安装部分成功时使用）。 */
   onReload: () => void;
 }) {
-  const [mode, setMode] = useState<InstallMode>("upload");
+  const [mode, setMode] = useState<InstallMode>("library");
   const [overwrite, setOverwrite] = useState(false);
   const [busy, setBusy] = useState(false);
   const [errors, setErrors] = useState<string[]>([]);
