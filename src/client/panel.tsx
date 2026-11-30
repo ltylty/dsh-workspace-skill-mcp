@@ -719,6 +719,12 @@ function InstallDialog({
         {mode === "library" && (
           <div className="skp-field">
             <span className="skp-field-label">预置</span>
+            {/* 列表在途：渲染与结果区同尺寸的占位框，避免数据到达后弹框高度跳变。 */}
+            {library === undefined && libraryError === undefined && (
+              <div className="skp-pick-loading" aria-live="polite">
+                加载中…
+              </div>
+            )}
             {libraryError !== undefined && <div className="skp-error">{libraryError}</div>}
             {library !== undefined && library.dir === undefined && (
               <span className="skp-note">
