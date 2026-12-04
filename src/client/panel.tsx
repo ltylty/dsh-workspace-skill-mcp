@@ -111,16 +111,46 @@ function WorkspaceRail({
   value: string;
   onSelect(path: string): void;
 }) {
+  const [query, setQuery] = useState("");
+  const q = query.trim().toLowerCase();
+  const visibleItems = useMemo(() => {
+    if (q.length === 0) return items;
+    return items.filter((item) => {
+      // 只用工作区名（title）搜索；path 的 basename 作为备选（某些条目 title 为空）
+      const name = String(item.title ?? "").toLowerCase();
+      const pathSegments = String(item.path).split(/[/\\]/).filter(Boolean);
+      const basename = (pathSegments[pathSegments.length - 1] ?? "").toLowerCase();
+      return name.includes(q) || (name.length === 0 && basename.includes(q));
+    });
+  }, [items, q]);
+
   return (
     <nav className="skp-wsrail" aria-label="工作区">
       <div className="skp-wsrail-head">
         <span>工作区</span>
-        <span className="skp-wsrail-count">{items.length}</span>
+        <span className="skp-wsrail-count">{q.length > 0 ? `${visibleItems.length}/${items.length}` : items.length}</span>
       </div>
+      {items.length > 0 && (
+        <input
+          className="skp-ws-search"
+          type="text"
+          placeholder="搜索工作区…"
+          aria-label="搜索工作区"
+          autoComplete="off"
+          autoCorrect="off"
+          autoCapitalize="off"
+          spellCheck={false}
+          value={query}
+          onInput={(event) => setQuery((event.target as HTMLInputElement).value)}
+          onChange={(event) => setQuery((event.target as HTMLInputElement).value)}
+        />
+      )}
       {items.length === 0 ? (
         <div className="skp-wsrail-empty">（无工作区）</div>
+      ) : visibleItems.length === 0 ? (
+        <div className="skp-wsrail-empty">无匹配的工作区</div>
       ) : (
-        items.map((item) => {
+        visibleItems.map((item) => {
           const active = item.path === value;
           const hasTitle = typeof item.title === "string" && item.title.length > 0;
           return (
