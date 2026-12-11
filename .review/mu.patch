@@ -1,0 +1,762 @@
+diff --git a/docs/security-review.md b/docs/security-review.md
+new file mode 100644
+index 0000000..5893cd9
+--- /dev/null
++++ b/docs/security-review.md
+@@ -0,0 +1,204 @@
++# 安全审计与优化分析
++
++审计对象：`dsh-mu-sandbox`（本地检出 `462120e`，服务器部署为 `8c3fef0` + 未提交改动）
++审计方式：静态代码审阅 + 对线上部署 `dsh-harness`（`10.0.45.9`）与共享沙箱 `sandbox-6ca87cec` 的实测验证。
++请求链路：`http://bi-test.stnts.com:8089/bi-bak/bi-dsh/` → nginx → BI 网关 → deepseek harness（容器内 3079 端口）
++
++---
++
++## 一、结论摘要
++
++隔离设计整体是成立的：**跨租户的文件隔离在 POSIX 层真实验证通过**，租户 uid 具备按 IP 出站的网络能力，但无法读取其他租户目录、无法访问 harness 自身端口。真正的风险集中在**身份入口的可达性**和**部署配置的凭据管理**上，而不是文件隔离实现本身。
++
++| 级别 | 编号 | 问题 | 位置 |
++|---|---|---|---|
++| 严重 | S1 | `sso.cookie` 回退使认证绕过网关注入头，且 `/admin`、`/audit` 可越权 | `src/login/identity.js:122-138` |
++| 高 | S2 | 容器以 `--privileged` 运行，`/root/.dsh` 整目录 rw 挂载 | 部署 `docker inspect` |
++| 高 | S3 | Redis 口令、MCP Token 以明文写在 profile patch 中 | 部署配置 |
++| 高 | S4 | 治理插件（skill / MCP / 导出 / 品牌）绕过 `/api` 墙，未做租户隔离 | 部署 `package.json` |
++| 中 | M1 | 历史账号目录遗留为 `root:root 2710`，永久不可用 | `/data/sandbox/workspaces` |
++| 中 | M2 | `sandboxSessionLimit` 未设置（0=无上限） | 部署配置 |
++| 中 | M3 | JWT 签名私钥与批处理 service token 共用 | `README` 已披露 |
++| 低 | L1 | 本地测试套件在 Windows 下多例失败（平台差异，非产品缺陷） | `test/` |
++| 低 | L2 | `policy.test.js` 一例失败（路径分隔符断言） | `test/policy.test.js` |
++
++---
++
++## 二、严重问题
++
++### S1：`sso.cookie` 回退构成认证绕过
++
++**代码事实**（`src/login/identity.js:118-138`）：
++
++```js
++// Header first; fall back to the configured cookie so deployments whose
++// reverse proxy strips non-standard headers (or where no injecting gateway
++// exists at all) still resolve identity.
++const tokenOf = (request) => {
++  const raw = request?.headers?.[sso.header]
++  const value = Array.isArray(raw) ? raw[0] : raw
++  return tokenText(value) ?? cookieOf(request)
++}
++```
++
++线上配置同时启用了两者：
++
++```yaml
++sso:
++  header: bi-token
++  cookie: ST_BI_SESSION
++```
++
++`ST_BI_SESSION` 是浏览器会**自动携带**的 Cookie（`Path=/`），而 `bi-token` 本应是网关注入的、浏览器无法自行伪造的头。两者被当作等价凭据后，任何能让浏览器发出一个携带该 Cookie 的请求的场景，都直接获得了身份——包括 `http://10.0.45.9:3080` 这种绕开网关的地址。
++
++**实测证据**（在内网直连 3080，不携带 `bi-token`）：
++
++```
++GET /                       (仅 Cookie) → 200
++GET /api/auth/me            (仅 Cookie) → 200  {"username":"819031737","isAdmin":true,...}
++GET /admin                  (仅 Cookie) → 200   ← 管理员页面
++GET /audit/enter            (仅 Cookie) → 302   ← 可进入审计提权模式
++GET /api/auth/admin/users   (仅 Cookie) → 200   ← 全部账号列表
++```
++
++对照：不带任何凭据 → 401；携带伪造 Cookie → 401（证明查询确实打到 Redis，问题是"用哪个键"而非"是否校验"）。
++
++**放大因素**：容器把 3080 发布到 `0.0.0.0`（见 S2），且宿主机 `iptables`/`ufw` 均无规则（`ufw inactive`），所以这条绕过路径的可达范围完全取决于上层网络 ACL。
++
++**为什么 `/api/*` RPC 没被打穿**：上游 `browserAuth` 另有一套 Cookie 校验，所以 `POST /api/workspace.list` 仍返回 401。这**不是**本插件的防护，一旦上游放开或 `/api` 路径调整，S1 会直接升级为完整越权。
++
++**修复建议**：
++
++1. **优先**：线上删除 `sso.cookie`，只保留 `header: bi-token`，并确认 nginx 会丢弃客户端传入的 `bi-token`（`proxy_set_header bi-token "";` 或直接覆写）。
++2. 若确需回退，回退路径必须加网段/来源校验，且**不得**用于 `/admin`、`/audit/*` 等特权路由。
++3. 代码层建议：让 Cookie 回退仅允许"网关不可达"场景显式开启（如 `sso.cookie: { name: ..., allowWithoutHeader: true }`），默认关闭，并在启动日志中明确打印当前生效的来源。
++
++---
++
++### S2：容器 `--privileged` + `/root/.dsh` 整目录挂载
++
++```
++PRIVILEGED=true
++BINDS=/data/dsh:/root/.dsh:rw; /data/sandbox:/data/sandbox:rw; ...
++PORTS {"3080/tcp":[{"HostIp":"0.0.0.0","HostPort":"3080"}]}
++```
++
++`--privileged` 使容器获得全部 capability 并可访问宿主设备，一旦 dsh 进程被 RCE 即等价于宿主 root。同时 3080 绑定 `0.0.0.0`，与 S1 叠加后直接暴露在办公网段。
++
++**修复建议**：
++
++- 端口改为 `-p 127.0.0.1:3080:3079`，仅由同机 nginx 反代；内网再套防火墙白名单。
++- 去掉 `--privileged`，按实际需要最小化 `--cap-add`（该容器运行时仅需读写 `/data/sandbox` 与自己 profile 目录，不需要 SYS_ADMIN）。
++- 启用 `--security-opt no-new-privileges`、`--pids-limit`、只读根文件系统 + 具名卷。
++- `/root/.dsh` 中 `jwt-private.pem`、`.credentials.yaml`、`opensandbox.key` 均为 0600，但整目录 rw 挂载意味着容器内任何进程可改写它们；建议拆分挂载，只把需要持久化的子目录挂进去。
++
++---
++
++## 三、高危问题
++
++### S3：凭据以明文存于 profile patch
++
++线上 `cordis.patch.yml` 可见明文：
++
++```yaml
++redis:
++  password: '5mMieczYR90K'
++env:
++  WUTONG_MCP_TOKEN: TestTokenXxXxXxX
++```
++
++该文件位于 `/data/dsh/profiles/web/`，且 `/data/dsh` 被 rw 挂进容器。任何能读容器文件系统的路径都能拿到共享 Redis 口令——而该 Redis 同时是**网关自身的会话库**，泄露即等于可以伪造任意用户会话（`bi:sessions:<token>` → `__USER__`）。
++
++**修复建议**：
++
++- 改为环境变量注入（`redis.password` 从 `process.env` 读取，或 `redis.passwordFile` 指向 0600 文件），插件侧增加 `passwordFile` 支持。
++- 定期轮换该口令并审计 Redis 侧访问来源。
++- `WUTONG_MCP_TOKEN` 同理，改用 `env` 引用宿主环境变量而非字面量。
++
++### S4：治理插件绕过 `/api` 墙，未做租户隔离
++
++部署启用了以下插件：
++
++```
++dsh-workspace-skill-mcp, dsh-workspace-file-export, dsh-brand-studio,
++dsh-context, @mrweicodes/dsh-loop-guard, ...
++```
++
++`bridge.js` 的 `/api` 墙只拦截 `endpointFromUrl()` / `endpointFromChannelUrl()` 能解析的路径。这些第三方插件各自用 `webServer.register` 注册**自己的前缀路由**（只有 `capability-panel` 被显式纳入 `USER_ALLOWED`），因此它们的写操作（安装 skill、改 MCP、导出工作区）不在 `USER_ALLOWED` 的治理范围内。
++
++`policy.js:22-26` 的注释本身已指出这一点：
++
++> Note the channel manages host-wide skills / MCP configuration; letting ordinary users in is a deployment choice, not a tenant boundary — the plugin does not scope its global area per user.
++
++即：skill 与 MCP 配置是**全局共享**的。租户 A 写入的 skill / MCP 会对租户 B 生效，而 skill 内容最终会在租户的隔离会话中执行。
++
++**修复建议**：
++
++- 逐一审计上述插件的注册路由，确认每个前缀路由都经过 `bridge.js` 的同一套身份与归属校验。
++- 若无法隔离，至少把写操作限制为管理员（在 `policy.js` 增加路由级白名单并复用 `privileged()` 判定）。
++- 在 README 中明确列出"哪些能力是租户级、哪些是全局级"。
++
++---
++
++## 四、中危问题
++
++### M1：遗留 `root:root 2710` 账号目录
++
++```
++drwx--S---  3 root root  821072168
++drwx--S---  3 root root  825022872
++```
++
++其余账号均为 `61001-61012` 且 `2770`。这两个目录属主仍是 root，租户自己的 uid 无法写入，而 `adoptOwnershipCommand` 对 `root` 属主的祖先目录会执行 chown 接管——需要确认它们是否仍被注册表引用，否则是"用户无法使用自己工作区"的功能故障。
++
++**建议**：核对 `opensandbox-users.json` 与目录属主，对已无对应 uid 的目录归档或重新接管。
++
++### M2：隔离会话无全局限额
++
++`sessionPoolMax` 默认 5、`sessionQueueLimit` 默认 64，但 `sandboxSessionLimit` 未配置（默认 0 = 不限制）。所有用户共享同一个沙箱容器（`cpu: 4`, `memory: 8Gi`），单个用户可通过多开应用耗尽容器资源，形成跨租户 DoS。
++
++**建议**：设置 `sandboxSessionLimit: 200` 之类的上限，并给容器加 `--pids-limit`。
++
++### M3：JWT 私钥与 service token 共用
++
++README 已披露：`jwt-private.pem` 同时用于 `typ: "user"`（30 分钟）与批处理 `typ: "service"`（30 天）。能读该密钥者即可伪造长期 service token。
++
++**建议**：验证方支持双公钥后立即拆分密钥；在此之前限制密钥文件的宿主侧读权限范围。
++
++---
++
++## 五、已确认**没有**问题的项（实测）
++
++以下是我实际验证通过、可以放心的部分，避免后续重复排查：
++
++| 检查项 | 方法 | 结果 |
++|---|---|---|
++| 跨租户文件读取 | 以 uid 61000 读取 815061080 的目录 | `Permission denied` ✅ |
++| 跨租户路径穿越 | `815061080/tmp/.././tmp` | `Permission denied` ✅ |
++| 附件货架越权 | 读 `.dsh-attachments/<其他用户>/v1` | `Permission denied` ✅ |
++| 租户访问 harness 端口 | 沙箱内请求 `10.0.45.9:3079` | `Connection refused` ✅ |
++| 无凭据访问 3080 | `GET /`、`/api/auth/me` | `401` ✅ |
++| 伪造 Cookie | `ST_BI_SESSION=deadbeef...` | `401` ✅ |
++| 身份存储故障语义 | 代码审阅 `identity.js` | 503 而非 401 ✅ |
++| 审计提权 Cookie | `audit.js:59-70` | HMAC + 属主绑定 + 时效校验 ✅ |
++
++`test/sso.mjs`(23)、`test/gateway.mjs`(11)、`test/isolation.test.js`(34)、`test/schedule-scope.mjs`(16)、`test/attachments.test.js`(13) 均在本地通过。
++
++---
++
++## 六、优化建议（非安全问题）
++
++1. **Redis 连接目前是单连接串行管道**（`redis.js`）。所有请求共用一条 socket，`MAX_QUEUE = 64`。网关高峰期可能出现队头阻塞导致 503。建议改为小连接池（如 4 条）或引入 `HGET` 的本地短 TTL 缓存（注意会削弱"登出即时生效"的语义，需权衡）。
++2. **`IdentityMirror` 用 `sha256(token)` 作 key 是正确的**，但 `peerOf()` 命中镜像后不再校验 Redis。若网关侧会话被撤销，最多有 `mirrorTtlSeconds`(60s) 的窗口。可接受，但建议在文档中写明。
++3. **`bridge.js` 的 `attachTee` 会缓冲整个响应体**（`DENY_BODY_LIMIT_BYTES = 1MB`）。`workspace.list` 在超大工作区下会超过上限而被 fail-closed 成 403，用户体验与安全语义被混在一起。建议改为流式过滤或提高上限并记日志。
++4. **`sessionTmpCommand` 每次会话创建都遍历 `/tmp` 下所有条目做 chown**（`isolation.mjs:610-617`）。用户 `/tmp` 文件多时会有明显延迟，建议改按需或增量处理。
++5. **`workspaceTitle()` 用中文姓名作目录名**，并用 `stripEmployeeNumber` 去掉工号括号。若两名员工姓名相同（如重名"张三"），会争用同一目录。当前靠 `rootsOf()` 的 `insideBoth` 收敛，但建议在注册表中对 `(username → title)` 做唯一性检查。
++6. **`docker/Dockerfile` 基于 `opensandbox/execd:v1.1.0`**，线上实际使用 `opensandbox/execd_bash:v1.2`。两者已经漂移，建议固化为可复现的镜像来源并记录 digest。
++
++---
++
++## 七、修复优先级
++
++1. **立即**：删除 `sso.cookie` 回退（S1）；`-p 127.0.0.1:3080:3079` + 防火墙（S2）。
++2. **本周**：轮换 Redis 口令、迁移到 `passwordFile`（S3）；去掉 `--privileged`（S2）。
++3. **本月**：审计 S4 中各插件的路由注册；设置 `sandboxSessionLimit`（M2）；处理遗留 root 目录（M1）。
+diff --git a/index.mjs b/index.mjs
+index 497a186..7bb2f29 100644
+--- a/index.mjs
++++ b/index.mjs
+@@ -40,6 +40,7 @@ import { createAuditMode } from './src/login/audit.js'
+ import { createAuditTree } from './src/login/audit-tree.js'
+ import { createAuthRoutes } from './src/login/api.js'
+ import { createBridgeWall } from './src/login/bridge.js'
++import { installCurrentUser } from './src/login/current-user.js'
+ import { createGatewayHandler } from './src/login/gateway.js'
+ import { createGuardState, installAdmit, installGuard } from './src/login/guard.js'
+ import { createIdentityService } from './src/login/identity.js'
+@@ -535,6 +536,11 @@ export function apply(ctx, config = {}) {
+     buildAuditTree: auditTree,
+   })
+   installAdmit(ctx, { auth, audit })
++  // Out-of-band host routes (a plugin's own webServer prefix) never cross the
++  // `/api` waterfall, so they cannot see who is calling. Publish the identity
++  // service on the connection seat for them; they run as the operator inside
++  // the host process, where the container uid fence does not apply.
++  installCurrentUser(ctx, { auth, als, workspaceRoots: ownership.workspaceRoots })
+   installSandboxGuard(ctx)
+   installModelSelectionLock(ctx)
+   installScheduleToolScope(ctx, {
+diff --git a/package.json b/package.json
+index 77cd3b6..4eef743 100644
+--- a/package.json
++++ b/package.json
+@@ -33,7 +33,7 @@
+   },
+   "scripts": {
+     "check": "for f in index.mjs src/*.mjs src/login/*.js lib/*.js scripts/*.mjs; do node --check \"$f\" || exit 1; done",
+-    "test": "node --test test/session-pool.mjs test/mount-policy.mjs test/bundle.mjs test/mock-e2e.mjs test/isolation.mjs test/isolation-ready.mjs test/fs-adopt.mjs test/attachments.test.js test/policy.test.js test/schedule-scope.mjs test/isolation.test.js test/user-registry.mjs test/hardening.mjs test/gateway.mjs test/sso.mjs test/jwt.mjs test/sse-timeout.mjs test/audit-tree.test.js test/audit-mode.test.js"
++    "test": "node --test test/session-pool.mjs test/mount-policy.mjs test/bundle.mjs test/mock-e2e.mjs test/isolation.mjs test/isolation-ready.mjs test/fs-adopt.mjs test/attachments.test.js test/policy.test.js test/schedule-scope.mjs test/isolation.test.js test/user-registry.mjs test/hardening.mjs test/gateway.mjs test/sso.mjs test/jwt.mjs test/sse-timeout.mjs test/audit-tree.test.js test/audit-mode.test.js test/current-user.mjs"
+   },
+   "dependencies": {
+     "undici": "^6.29.1",
+diff --git a/src/login/current-user.js b/src/login/current-user.js
+new file mode 100644
+index 0000000..9cca29f
+--- /dev/null
++++ b/src/login/current-user.js
+@@ -0,0 +1,198 @@
++/**
++ * Identity hand-off for host-side tenant code.
++ *
++ * The enterprise front door resolves a caller by reading the gateway session
++ * out of Redis on every `/api` request. That resolution runs inside the
++ * `connection/request` waterfall, which `dsh-client-connection` only fires for
++ * its OWN `/api` prefix route: a third-party plugin that registers its own
++ * `webServer` prefix (the capability panel's `/capability-panel`, for example)
++ * never passes through it.
++ *
++ * Those out-of-band routes execute INSIDE the host process, as the operator, so
++ * the container world's per-user uid fence does not reach them — a path a
++ * caller supplies to such a route is a host filesystem path with root
++ * privileges behind it. They therefore have to do their own tenant check, and
++ * to do that they need two things the connection service cannot give them:
++ * "who is calling" and "which host directories that account owns".
++ *
++ * `requestRejection` answers a different question. It returns 401/403/undefined
++ * and nothing else, and the peer it admits is the operator's single shared
++ * `browserPeer` — the upstream connection layer has no user concept at all.
++ *
++ * This module publishes both answers as `connection.currentUser(request)`.
++ * The account comes from the SAME identity service the `/api` wall uses, and
++ * the roots come from the SAME `workspaceParents` list the ownership checks
++ * use, so there is exactly one authentication path and one definition of the
++ * user tree in the deployment. A consumer never has to be told the workspace
++ * layout: re-deriving it from a second copy of the config is precisely the
++ * drift this hand-off exists to remove.
++ */
++import { AsyncLocalStorage } from 'node:async_hooks'
++import { realpathSync } from 'node:fs'
++import { basename, dirname, join, resolve } from 'node:path'
++
++/** Shared registration stack for the identity hand-off on a connection. */
++const PATCHED = Symbol.for('dsh-mu-sandbox.connection-current-user')
++
++/**
++ * Canonicalize a path that may not exist yet, by resolving the longest
++ * existing prefix and re-appending the missing components literally.
++ *
++ * The farm derives a user's roots as `<workspaceParent>/<username>`, and the
++ * user directory does not exist until that account's first visit. A plain
++ * `realpath` therefore fails, and falling back to the literal spelling makes
++ * the hand-off disagree with the execution world the moment a workspace parent
++ * sits behind a symlink:
++ *
++ *   handed out   /alias/ws/alice     (literal)
++ *   real cwd     /real/ws/alice/proj (realpath)
++ *   containment  → false → every skill operation refused
++ *
++ * `WorkspaceOwnership.canonicalExisting` solves the same problem for the
++ * ownership checks; this is the same rule applied to the roots we publish, so
++ * producer and consumer agree on one spelling.
++ */
++function canonicalizeLenient(path) {
++  const absolute = resolve(path)
++  const missing = []
++  let current = absolute
++  for (;;) {
++    try {
++      const real = realpathSync(current)
++      return missing.length === 0 ? real : join(real, ...missing.reverse())
++    } catch {
++      const parent = dirname(current)
++      if (parent === current) return absolute
++      missing.push(basename(current))
++      current = parent
++    }
++  }
++}
++
++/**
++ * Publish `connection.currentUser(request)` backed by the front door's
++ * identity service.
++ *
++ * The registry is the contract:
++ *
++ *   `currentUser(request)` → `{ token, user: { username, isAdmin },
++ *                              workspaceRoots: string[] }`
++ *                          | `undefined` when unauthenticated.
++ *
++ * `workspaceRoots` is every `<workspaceParent>/<username>` the account owns.
++ * A consumer must treat an EMPTY list as "this account owns nothing" and refuse,
++ * never as "unrestricted"; it is empty only when the deployment configured no
++ * workspace parents, which is not a farm deployment.
++ *
++ * `currentUser` resolves like `auth.resolve` otherwise:
++ *
++ *   - an unknown/expired/absent token → `undefined`
++ *   - the identity store being down   → throws `IdentityUnavailableError`
++ *
++ * An outage must stay distinguishable from "not authenticated", so each
++ * consumer can answer 503 rather than telling a real user they are logged out.
++ *
++ * This module never installs a permissive default, and a plugin mounted before
++ * it simply sees no property until the connection seat appears.
++ *
++ * @param ctx - owning Cordis context.
++ * @param auth - the identity service (`createIdentityService(...)`).
++ * @param workspaceRoots - the configured workspace parents (the same list
++ *   `WorkspaceOwnership` and the mount table read).
++ * @param als - the request-scoped `AsyncLocalStorage` the `/api` wall fills in.
++ *   Exposed as `currentUserOf()` so a consumer running INSIDE that frame (a
++ *   listener on `connection/request`, which does wrap `/api`) can read the
++ *   account without a second Redis round trip.
++ */
++export function installCurrentUser(ctx, { auth, als, workspaceRoots = [] }) {
++  if (auth === undefined || typeof auth.resolve !== 'function') {
++    throw new Error('dsh-mu-sandbox: installCurrentUser needs the identity service')
++  }
++  const parents = Array.isArray(workspaceRoots) ? workspaceRoots.filter((entry) => typeof entry === 'string' && entry !== '') : []
++
++  /**
++   * Attach the account's own trees. Resolved per request from the configured
++   * parents rather than cached, so a profile change (or a symlinked parent
++   * canonicalized elsewhere) cannot leave a stale root served to a consumer.
++   *
++   * Roots are canonicalized with the same longest-existing-prefix rule the
++   * ownership checks use: a consumer compares them against a `realpath`ed
++   * `cwd`, so a literal spelling would never match behind a symlinked parent.
++   */
++  const withRoots = (resolved) => {
++    if (resolved === undefined || resolved === null) return resolved
++    const user = resolved.user
++    if (user === undefined || typeof user.username !== 'string' || user.username === '') return resolved
++    return {
++      ...resolved,
++      workspaceRoots: parents.map((parent) => canonicalizeLenient(join(parent, user.username))),
++    }
++  }
++
++  ctx.inject(['connection'], (connectionCtx) => {
++    const connection = connectionCtx.get('connection')
++    if (connection === undefined) return
++
++    // Entries live on the connection so separate copies of this plugin can
++    // share the stack through the global symbol. The published functions are
++    // installed once and always delegate to the last active entry.
++    let entries = connection[PATCHED]
++    if (!Array.isArray(entries)) {
++      entries = []
++      Object.defineProperty(connection, PATCHED, { configurable: true, value: entries })
++      Object.defineProperty(connection, 'currentUser', {
++        configurable: true,
++        enumerable: false,
++        value: async (request) => {
++          const entry = entries[entries.length - 1]
++          return entry === undefined ? undefined : entry.currentUser(request)
++        },
++      })
++      // Only meaningful while an `/api` request frame is active; undefined
++      // otherwise, which is exactly the fail-closed answer for an unauthenticated
++      // caller on an out-of-band route.
++      Object.defineProperty(connection, 'currentUserOf', {
++        configurable: true,
++        enumerable: false,
++        value: () => {
++          const entry = entries[entries.length - 1]
++          return entry === undefined ? undefined : entry.currentUserOf()
++        },
++      })
++    }
++
++    const entry = {
++      currentUser: async (request) => withRoots(await auth.resolve(request)),
++      currentUserOf: () => {
++        const account = als instanceof AsyncLocalStorage ? als.getStore() : undefined
++        if (account === undefined) return undefined
++        return withRoots({ user: account })
++      },
++    }
++    entries.push(entry)
++
++    let active = true
++    connectionCtx.effect(() => () => {
++      if (!active) return
++      active = false
++      const index = entries.indexOf(entry)
++      if (index === -1) return
++      entries.splice(index, 1)
++      if (entries.length > 0 || connection[PATCHED] !== entries) return
++      delete connection.currentUser
++      delete connection.currentUserOf
++      delete connection[PATCHED]
++    }, 'dsh-mu-sandbox: connection.currentUser restore')
++  })
++}
++
++/**
++ * Whether a connection service exposes the identity hand-off.
++ *
++ * A consumer should call this before relying on `currentUser`, so an absent
++ * property becomes an explicit refusal rather than a `undefined is not a
++ * function` that a careless catch block might swallow into an allow.
++ */
++export function connectionHasCurrentUser(connection) {
++  return connection !== undefined && connection !== null && typeof connection.currentUser === 'function'
++}
+diff --git a/test/current-user.mjs b/test/current-user.mjs
+new file mode 100644
+index 0000000..87fc3fa
+--- /dev/null
++++ b/test/current-user.mjs
+@@ -0,0 +1,305 @@
++/**
++ * The `connection.currentUser` identity hand-off.
++ *
++ * A plugin that serves its own `webServer` prefix route never passes through
++ * the `connection/request` waterfall (that one is mounted by
++ * `dsh-client-connection` inside its own `/api` route), so it has no way to
++ * learn who is calling. Those routes run as the operator in the host process,
++ * outside the container's per-user uid fence, which is why they need an
++ * identity of their own before they touch a caller-supplied path.
++ *
++ * These tests pin the contract such a consumer depends on:
++ *
++ * - an authenticated caller resolves to their account AND the host trees
++ *   that account owns, derived from the same workspaceParents the ownership
++ *   checks use (so a consumer never keeps a second copy of the layout);
++ * - an absent / unknown / expired token resolves to `undefined`;
++ * - an identity-store outage THROWS instead of looking like a logout;
++ * - an unpatched connection exposes nothing, so a consumer that requires the
++ *   property refuses rather than silently proceeding.
++ */
++import assert from 'node:assert/strict'
++import { AsyncLocalStorage } from 'node:async_hooks'
++import test from 'node:test'
++
++import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++
++import { connectionHasCurrentUser, installCurrentUser } from '../src/login/current-user.js'
++import { IdentityUnavailableError } from '../src/login/identity.js'
++
++const PATCHED = Symbol.for('dsh-mu-sandbox.connection-current-user')
++
++/** Minimal Cordis-like context: only `inject` is needed to publish a seat. */
++function makeCtx(connection) {
++  const disposers = []
++  return {
++    disposers,
++    inject(_services, run) {
++      run({
++        get(name) {
++          return name === 'connection' ? connection : undefined
++        },
++        effect(factory) {
++          disposers.push(factory())
++        },
++      })
++    },
++  }
++}
++
++function requestWithHeaders(headers) {
++  return { headers, socket: { remoteAddress: '127.0.0.1' } }
++}
++
++/** A stand-in identity service keyed by the `bi-token` value. */
++function makeAuth(table, { down = false } = {}) {
++  return {
++    async resolve(request) {
++      if (down) throw new IdentityUnavailableError('identity store is unavailable')
++      const token = request?.headers?.['bi-token']
++      const user = token === undefined ? undefined : table[token]
++      if (user === undefined) return undefined
++      return { token, user }
++    },
++  }
++}
++
++test('publishes currentUser that resolves the caller account', async () => {
++  const connection = {}
++  const ctx = makeCtx(connection)
++  const auth = makeAuth({ tok_alice: { username: 'alice', isAdmin: false } })
++  installCurrentUser(ctx, { auth, als: new AsyncLocalStorage() })
++
++  assert.equal(connectionHasCurrentUser(connection), true)
++  const who = await connection.currentUser(requestWithHeaders({ 'bi-token': 'tok_alice' }))
++  assert.equal(who.user.username, 'alice')
++  assert.equal(who.token, 'tok_alice')
++})
++
++test('an unknown or absent token resolves to undefined, never to a user', async () => {
++  const connection = {}
++  const ctx = makeCtx(connection)
++  installCurrentUser(ctx, { auth: makeAuth({}), als: new AsyncLocalStorage() })
++
++  assert.equal(await connection.currentUser(requestWithHeaders({ 'bi-token': 'nope' })), undefined)
++  assert.equal(await connection.currentUser(requestWithHeaders({})), undefined)
++})
++
++test('an identity-store outage throws instead of resolving to "logged out"', async () => {
++  const connection = {}
++  const ctx = makeCtx(connection)
++  installCurrentUser(ctx, { auth: makeAuth({}, { down: true }), als: new AsyncLocalStorage() })
++
++  await assert.rejects(
++    () => connection.currentUser(requestWithHeaders({ 'bi-token': 'tok_alice' })),
++    (error) => error instanceof IdentityUnavailableError,
++  )
++})
++
++test('currentUserOf reads the request-scoped account, undefined outside a frame', () => {
++  const connection = {}
++  const ctx = makeCtx(connection)
++  const als = new AsyncLocalStorage()
++  installCurrentUser(ctx, { auth: makeAuth({}), als })
++
++  assert.equal(connection.currentUserOf(), undefined)
++  als.run({ username: 'alice', isAdmin: false }, () => {
++    // 与 currentUser 同形状：{ user, workspaceRoots }，不再直接返回账号对象。
++    assert.equal(connection.currentUserOf().user.username, 'alice')
++  })
++  assert.equal(connection.currentUserOf(), undefined)
++})
++
++test('an unpatched connection exposes no identity, so a consumer must refuse', () => {
++  const connection = {}
++  assert.equal(connectionHasCurrentUser(connection), false)
++  // The property is simply absent; a checker that reads it can never mistake
++  // "not published" for "this caller is trusted".
++  assert.equal(typeof connection.currentUser, 'undefined')
++})
++
++test('the published properties are restored on dispose', () => {
++  const connection = {}
++  const ctx = makeCtx(connection)
++  installCurrentUser(ctx, { auth: makeAuth({}), als: new AsyncLocalStorage() })
++  assert.equal(typeof connection.currentUser, 'function')
++
++  for (const dispose of ctx.disposers) dispose()
++  assert.equal(typeof connection.currentUser, 'undefined')
++  assert.equal(typeof connection.currentUserOf, 'undefined')
++  assert.equal(connectionHasCurrentUser(connection), false)
++  assert.equal(Object.hasOwn(connection, PATCHED), false)
++})
++
++test('a second mount takes over the seat and keeps it after the first disposes', async () => {
++  const connection = {}
++  const firstAuth = makeAuth({ tok_alice: { username: 'alice', isAdmin: false } })
++  const secondAuth = makeAuth({ tok_bob: { username: 'bob', isAdmin: false } })
++  const first = makeCtx(connection)
++  installCurrentUser(first, { auth: firstAuth, als: new AsyncLocalStorage() })
++  installCurrentUser(makeCtx(connection), { auth: secondAuth, als: new AsyncLocalStorage() })
++
++  // 后安装者接管：解析走它自己的身份服务
++  const who = await connection.currentUser(requestWithHeaders({ 'bi-token': 'tok_bob' }))
++  assert.equal(who.user.username, 'bob')
++
++  // 先安装者卸载时不得删掉接管者安装的 seat
++  for (const dispose of first.disposers) dispose()
++  assert.equal(typeof connection.currentUser, 'function')
++  const after = await connection.currentUser(requestWithHeaders({ 'bi-token': 'tok_bob' }))
++  assert.equal(after.user.username, 'bob')
++})
++
++test('the first mount keeps serving when the second mount disposes first', async () => {
++  const connection = {}
++  const firstAuth = makeAuth({ tok_alice: { username: 'alice', isAdmin: false } })
++  const secondAuth = makeAuth({ tok_bob: { username: 'bob', isAdmin: false } })
++  const firstAls = new AsyncLocalStorage()
++  const secondAls = new AsyncLocalStorage()
++  const first = makeCtx(connection)
++  const second = makeCtx(connection)
++  installCurrentUser(first, { auth: firstAuth, als: firstAls })
++  const currentUser = connection.currentUser
++  const currentUserOf = connection.currentUserOf
++  installCurrentUser(second, { auth: secondAuth, als: secondAls })
++
++  // 多实例共用同一组稳定入口，后安装者位于栈顶。
++  assert.equal(connection.currentUser, currentUser)
++  assert.equal(connection.currentUserOf, currentUserOf)
++  secondAls.run({ username: 'bob' }, () => {
++    assert.equal(connection.currentUserOf().user.username, 'bob')
++  })
++
++  // B 先卸载（包括重复 dispose）只能移除自己的注册项，A 立即重新成为栈顶。
++  for (const dispose of second.disposers) dispose()
++  for (const dispose of second.disposers) dispose()
++  assert.equal(connection.currentUser, currentUser)
++  assert.equal(connection.currentUserOf, currentUserOf)
++  const who = await connection.currentUser(requestWithHeaders({ 'bi-token': 'tok_alice' }))
++  assert.equal(who.user.username, 'alice')
++  firstAls.run({ username: 'alice' }, () => {
++    assert.equal(connection.currentUserOf().user.username, 'alice')
++  })
++  secondAls.run({ username: 'bob' }, () => {
++    assert.equal(connection.currentUserOf(), undefined)
++  })
++
++  // 最后一个实例卸载时才删除接口和共享状态，重复卸载保持幂等。
++  for (const dispose of first.disposers) dispose()
++  for (const dispose of first.disposers) dispose()
++  assert.equal(typeof connection.currentUser, 'undefined')
++  assert.equal(typeof connection.currentUserOf, 'undefined')
++  assert.equal(Object.hasOwn(connection, PATCHED), false)
++})
++
++test('installCurrentUser refuses to mount without an identity service', () => {
++  assert.throws(
++    () => installCurrentUser(makeCtx({}), { auth: undefined, als: new AsyncLocalStorage() }),
++    /needs the identity service/,
++  )
++})
++
++test('currentUser carries the account workspace roots', async () => {
++  const connection = {}
++  const ctx = makeCtx(connection)
++  const auth = makeAuth({ tok_alice: { username: 'alice', isAdmin: false } })
++  const parent = mkdtempSync(join(tmpdir(), 'cu-'))
++  try {
++    installCurrentUser(ctx, { auth, als: new AsyncLocalStorage(), workspaceRoots: [parent] })
++
++    const who = await connection.currentUser(requestWithHeaders({ 'bi-token': 'tok_alice' }))
++    assert.deepEqual(who.workspaceRoots, [join(realpathSync(parent), 'alice')])
++  } finally {
++    rmSync(parent, { recursive: true, force: true })
++  }
++})
++
++test('every configured parent yields one root for the account', async () => {
++  const connection = {}
++  const ctx = makeCtx(connection)
++  const auth = makeAuth({ tok_alice: { username: 'alice', isAdmin: false } })
++  const a = mkdtempSync(join(tmpdir(), 'cu-a-'))
++  const b = mkdtempSync(join(tmpdir(), 'cu-b-'))
++  try {
++    installCurrentUser(ctx, { auth, als: new AsyncLocalStorage(), workspaceRoots: [a, b] })
++
++    const who = await connection.currentUser(requestWithHeaders({ 'bi-token': 'tok_alice' }))
++    assert.deepEqual(who.workspaceRoots, [join(realpathSync(a), 'alice'), join(realpathSync(b), 'alice')])
++  } finally {
++    rmSync(a, { recursive: true, force: true })
++    rmSync(b, { recursive: true, force: true })
++  }
++})
++
++test('an unauthenticated caller resolves to undefined, with no roots attached', async () => {
++  const connection = {}
++  const ctx = makeCtx(connection)
++  installCurrentUser(ctx, { auth: makeAuth({}), als: new AsyncLocalStorage(), workspaceRoots: ['/data/sandbox/workspaces'] })
++  assert.equal(await connection.currentUser(requestWithHeaders({ 'bi-token': 'nope' })), undefined)
++})
++
++test('no configured parents yields an EMPTY root list, never "unrestricted"', async () => {
++  // 没有 workspaceParents 就不是多租户部署。消费方必须把空数组理解为
++  // "这个账号什么都不能操作"，而不是"不限制"。
++  const connection = {}
++  const ctx = makeCtx(connection)
++  const auth = makeAuth({ tok_alice: { username: 'alice', isAdmin: false } })
++  installCurrentUser(ctx, { auth, als: new AsyncLocalStorage() })
++
++  const who = await connection.currentUser(requestWithHeaders({ 'bi-token': 'tok_alice' }))
++  assert.deepEqual(who.workspaceRoots, [])
++})
++
++test('currentUserOf also attaches roots for the request-scoped account', () => {
++  const connection = {}
++  const ctx = makeCtx(connection)
++  const als = new AsyncLocalStorage()
++  const parent = mkdtempSync(join(tmpdir(), 'cu-als2-'))
++  installCurrentUser(ctx, { auth: makeAuth({}), als, workspaceRoots: [parent] })
++
++  assert.equal(connection.currentUserOf(), undefined)
++  als.run({ username: 'alice', isAdmin: false }, () => {
++    const current = connection.currentUserOf()
++    assert.equal(current.user.username, 'alice')
++    assert.deepEqual(current.workspaceRoots, [join(realpathSync(parent), 'alice')])
++  })
++})
++
++test('roots 下发前已规范化：symlink parent 不会导致下游误拒', async () => {
++  const real = mkdtempSync(join(tmpdir(), 'cu-real-'))
++  const alias = join(tmpdir(), `cu-alias-${Date.now()}`)
++  symlinkSync(real, alias, 'dir')
++  try {
++    const connection = {}
++    const ctx = makeCtx(connection)
++    const auth = makeAuth({ tok_alice: { username: 'alice', isAdmin: false } })
++    installCurrentUser(ctx, { auth, als: new AsyncLocalStorage(), workspaceRoots: [alias] })
++
++    const who = await connection.currentUser(requestWithHeaders({ 'bi-token': 'tok_alice' }))
++    // 下发的必须是真实路径，否则消费方拿 realpath 过的 cwd 永远匹配不上
++    assert.deepEqual(who.workspaceRoots, [join(realpathSync(real), 'alice')])
++  } finally {
++    rmSync(alias, { recursive: true, force: true })
++    rmSync(real, { recursive: true, force: true })
++  }
++})
++
++test('第二个安装实例不会在第一个卸载时丢掉身份接口', async () => {
++  const connection = {}
++  const auth = makeAuth({ tok_alice: { username: 'alice', isAdmin: false } })
++  const first = makeCtx(connection)
++  const second = makeCtx(connection)
++  installCurrentUser(first, { auth, als: new AsyncLocalStorage() })
++  // 第二个实例注册到栈顶；第一个实例卸载只移除自己的注册项。
++  installCurrentUser(second, { auth, als: new AsyncLocalStorage() })
++
++  assert.equal(typeof connection.currentUser, 'function')
++  // 第一个实例卸载
++  for (const dispose of first.disposers) dispose()
++  // 接口必须仍然可用（否则仍存活的第二个实例会失去身份）
++  assert.equal(typeof connection.currentUser, 'function', '第一个实例卸载不应删除共享 seat')
++  const who = await connection.currentUser(requestWithHeaders({ 'bi-token': 'tok_alice' }))
++  assert.equal(who.user.username, 'alice')
++})

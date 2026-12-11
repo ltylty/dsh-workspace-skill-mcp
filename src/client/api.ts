@@ -11,7 +11,6 @@
  */
 
 import type { SkillFormat, SkillSpec } from "../skills/types.js";
-import type { McpServerEntry } from "../mcp/types.js";
 
 // ---------------------------------------------------------------------------
 // Skills 域
@@ -135,58 +134,6 @@ export interface SkillsApi {
 }
 
 // ---------------------------------------------------------------------------
-// MCP 域
-// ---------------------------------------------------------------------------
-
-/** 面板视角的一条 MCP server。 */
-export interface ClientMcpServer {
-  key: string;
-  serverName: string;
-  transport: "stdio" | "http";
-  enabled: boolean;
-  summary: string;
-  entry: McpServerEntry;
-  filePath: string;
-}
-
-/** 列表结果：servers + 非致命的读取错误。 */
-export interface ClientMcpList {
-  servers: ClientMcpServer[];
-  errors: string[];
-}
-
-/** 一条 server 在一个 session 内的挂载状态。 */
-export interface ClientMcpMount {
-  key: string;
-  serverName: string;
-  state: "mounted" | "failed" | "conflict";
-  error?: string;
-}
-
-/** 一个 session 的挂载状态视图。 */
-export interface ClientMcpStatus {
-  sessionId: string;
-  projectRoot?: string;
-  servers: ClientMcpMount[];
-}
-
-/** 新增/更新一条 server 的入参。 */
-export interface McpUpsertInput {
-  key: string;
-  entry: McpServerEntry;
-}
-
-/** MCP 域的面板 API。 */
-export interface McpApi {
-  list(): Promise<ClientMcpList>;
-  upsert(input: McpUpsertInput): Promise<OpResult>;
-  remove(input: { key: string }): Promise<OpResult>;
-  setEnabled(input: { key: string; enabled: boolean }): Promise<OpResult>;
-  /** 当前项目下各 session 的实时挂载状态。 */
-  status(): Promise<ClientMcpStatus[]>;
-}
-
-// ---------------------------------------------------------------------------
 // 面板根
 // ---------------------------------------------------------------------------
 
@@ -200,7 +147,6 @@ export interface WorkspaceOption {
 /** 面板需要的全部宿主能力，传输无关。 */
 export interface CapabilityPanelApi {
   skills: SkillsApi;
-  mcp: McpApi;
   /** 当前面板定位到的工作区目录（默认当前工作区；无工作区时为占位文案）。 */
   workspaceLabel(): string;
   /** 工作区下拉框可用的列表。 */

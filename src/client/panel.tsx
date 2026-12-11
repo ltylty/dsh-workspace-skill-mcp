@@ -1,13 +1,14 @@
 /**
  * Capability Panel 的 React 视图（侧栏底部按钮弹出的浮层面板）。
  *
- * 根容器按能力域分 Tab：
- *   - Skills：当前工作区项目级技能（`<项目根>/.agents/skills`）；
- *   - MCP：当前工作区项目级 `.mcp.json` 的 server 管理，带实时挂载状态
- *     （见 `mcp-panel.tsx`）。
+ * 面板当前只有一个能力域：
+ *   - Skills：当前工作区项目级技能（`<项目根>/.agents/skills`）。
+ *
+ * 项目级 MCP 管理已整体移除（stdio 条目会在宿主进程内以 operator 身份执行，
+ * 与多租户模型冲突），见 `remote.ts` 的说明。
  *
  * 工作区在左侧平铺为导航列表（不用下拉），默认高亮当前会话的工作区；
- * 点击任一行即把面板切换到该工作区，技能 / MCP 两个域共用同一选择。
+ * 点击任一行即把面板切换到该工作区。
  *
  * @module dsh-workspace-skill-mcp/client/panel
  */
@@ -22,25 +23,14 @@ import type {
   SkillsApi,
   WorkspaceOption,
 } from "./api.js";
-import { McpView } from "./mcp-panel.js";
 import { Modal } from "./modal.js";
 import { hasWorkspaceLabel, useAsyncList } from "./panel-common.js";
 import { locateSkillRoot, rerootEntries, stripCommonTopFolder } from "../shared/skill-locate.js";
 import { unzip } from "./unzip.js";
 import { base64ToBytes, buildZip, downloadBytes } from "./zip.js";
 
-/** 域 Tab 的取值。 */
-type DomainTab = "skills" | "mcp";
-
-/** 每个域 Tab 的展示文案。 */
-const DOMAIN_LABEL: Record<DomainTab, string> = {
-  skills: "技能",
-  mcp: "MCP",
-};
-
 /** 面板根组件：头部（标题 + 当前工作区 + 关闭按钮 + 域 Tab）+ 当前域视图。 */
 export function CapabilityPanel({ api }: { api: CapabilityPanelApi }) {
-  const [domain, setDomain] = useState<DomainTab>("skills");
   const [workspace, setWorkspace] = useState<string | undefined>(() => api.workspaceLabel());
   const [projects, setProjects] = useState(() => api.projects());
 
@@ -72,25 +62,12 @@ export function CapabilityPanel({ api }: { api: CapabilityPanelApi }) {
   return (
     <section className="skp-panel" aria-label="工作区技能">
       <header className="skp-header">
-        <div className="skp-tabs" role="tablist">
-          {(["skills", "mcp"] as DomainTab[]).map((d) => (
-            <button
-              key={d}
-              role="tab"
-              aria-selected={domain === d}
-              className={domain === d ? "skp-tab skp-tab-active" : "skp-tab"}
-              onClick={() => setDomain(d)}
-            >
-              {DOMAIN_LABEL[d]}
-            </button>
-          ))}
-        </div>
       </header>
 
       <div className="skp-main">
         <WorkspaceRail items={railItems} value={workspaceValue} onSelect={(path) => api.selectProject(path)} />
         <div className="skp-content">
-          {domain === "skills" ? <SkillsView api={api} workspace={workspace} /> : <McpView api={api} workspace={workspace} />}
+          <SkillsView api={api} workspace={workspace} />
         </div>
       </div>
     </section>

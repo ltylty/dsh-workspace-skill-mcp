@@ -46,7 +46,8 @@
     "host": "tsc -p tsconfig.json",
     "bundle": "tsdown",
     "watch": "tsc -p tsconfig.json --watch",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test test/workspace-guard.test.mjs test/skills-authz.test.mjs test/root-escape.test.mjs test/round2-hardening.test.mjs"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.0.4",

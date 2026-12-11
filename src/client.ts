@@ -27,7 +27,6 @@ const PANEL_ID = "workspace-skills";
 const zh = {
   "panel.title": "工作区技能",
   "panel.domain.skills": "技能",
-  "panel.domain.mcp": "MCP",
   "panel.search": "搜索…",
   "panel.loading": "加载中…",
   "panel.empty": "没有匹配项。",
@@ -38,7 +37,6 @@ const zh = {
 const en: Record<keyof typeof zh, string> = {
   "panel.title": "Workspace Skills",
   "panel.domain.skills": "Skills",
-  "panel.domain.mcp": "MCP",
   "panel.search": "Search…",
   "panel.loading": "Loading…",
   "panel.empty": "Nothing matches.",

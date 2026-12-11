@@ -13,7 +13,7 @@
  * @module dsh-workspace-skill-mcp/skills/disk
  */
 
-import { readFile, readdir, rm, stat } from "node:fs/promises";
+import { lstat, readFile, readdir, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 
@@ -207,6 +207,107 @@ export async function detectFormat(root: string, name: string): Promise<SkillFor
     if (await isFile(join(dirPath, "SKILL.md"))) return "directory";
   }
   return undefined;
+}
+
+/** 对同名 flat/directory 两个候选条目的 lstat 检查结果。 */
+export interface SkillEntryInspection {
+  flatPath: string;
+  dirPath: string;
+  skillPath: string;
+  /** 任一候选路径存在（包括 broken symlink）。 */
+  exists: boolean;
+  /** flat、目录本体或 SKILL.md 任一是符号链接。 */
+  hasSymlink: boolean;
+  /** 存在无法安全覆盖的异常类型，例如 flat 路径是目录、SKILL.md 是目录。 */
+  unsupported: boolean;
+  /** 与 detectFormat 相同的选择口径，但只使用 lstat，不跟随链接。 */
+  format?: SkillFormat;
+}
+
+/**
+ * 检查一个技能名的全部候选路径。
+ *
+ * 不能只检查当前选中的布局：`<name>.md` 是普通目录时，flat 探测会失败并
+ * 转而选择 `<name>/SKILL.md`；若只看 flat 就提前放行，目录外链即可绕过。
+ */
+export async function inspectSkillEntry(root: string, name: string): Promise<SkillEntryInspection> {
+  const flatPath = skillFilePath(root, name, "flat");
+  const dirPath = resourceDirectory(root, name);
+  const skillPath = skillFilePath(root, name, "directory");
+  const flat = await lstatIfExists(flatPath);
+  const dir = await lstatIfExists(dirPath);
+  const skill = dir?.isDirectory() ? await lstatIfExists(skillPath) : undefined;
+
+  return {
+    flatPath,
+    dirPath,
+    skillPath,
+    exists: flat !== undefined || dir !== undefined,
+    hasSymlink: flat?.isSymbolicLink() === true
+      || dir?.isSymbolicLink() === true
+      || skill?.isSymbolicLink() === true,
+    unsupported: (flat !== undefined && !flat.isFile())
+      || (dir !== undefined && !dir.isDirectory())
+      || (skill !== undefined && !skill.isFile()),
+    format: flat?.isFile()
+      ? "flat"
+      : dir?.isDirectory() && skill?.isFile()
+        ? "directory"
+        : undefined,
+  };
+}
+
+export type PrepareTargetResult =
+  | { ok: true; existed: boolean }
+  | { ok: false; errors: string[]; existed: boolean };
+
+/**
+ * create/install 共用的写前检查。
+ *
+ * `detectFormat` 只识别有效技能，会把“无 SKILL.md 的目录”和 broken symlink
+ * 当成不存在；直接写入就可能跟随这些链接。这里把**任何**同名条目都视为
+ * 占用，并拒绝所有 symlink。overwrite 时先删除经 lstat 确认的真实文件/目录，
+ * 从而也清掉旧目录里可能存在的资源软链。
+ */
+export async function prepareSkillTarget(
+  root: string,
+  name: string,
+  format: SkillFormat,
+  overwrite: boolean | undefined,
+  options: { rejectFormatChange?: boolean } = {},
+): Promise<PrepareTargetResult> {
+  const entry = await inspectSkillEntry(root, name);
+  if (entry.hasSymlink) {
+    return { ok: false, errors: [`skill "${name}" contains a symbolic link; remove it manually before writing`], existed: entry.exists };
+  }
+  if (entry.unsupported) {
+    return { ok: false, errors: [`skill "${name}" has an unsupported existing entry type`], existed: entry.exists };
+  }
+  if (entry.format !== undefined && entry.format !== format && options.rejectFormatChange === true) {
+    return {
+      ok: false,
+      errors: [`skill "${name}" already exists in a different format (${entry.format})`],
+      existed: true,
+    };
+  }
+  if (entry.exists && overwrite !== true) {
+    return { ok: false, errors: [`skill "${name}" already exists`], existed: true };
+  }
+  if (entry.exists) {
+    await rm(entry.flatPath, { recursive: true, force: true });
+    await rm(entry.dirPath, { recursive: true, force: true });
+  }
+  return { ok: true, existed: entry.exists };
+}
+
+/** lstat：不存在返回 undefined，其他错误继续抛出（fail closed）。 */
+async function lstatIfExists(path: string) {
+  try {
+    return await lstat(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
 }
 
 /**

@@ -1,7 +1,7 @@
 /**
  * `CapabilityPanelApi` 的 Web 客户端适配器：每个调用都走插件自有 RPC 通道
  * （`/capability-panel`，见 channel.ts），endpoint 按域前缀命名
- * （`skills.*` / `mcp.*`，见 remote.ts 的路由表）。
+ * （`skills.*`，见 remote.ts 的路由表）。
  *
  * 这里负责：包上信封 → 调用通道 → 解信封（失败抛错）→ 把宿主返回的
  * 普通对象投影成客户端类型。

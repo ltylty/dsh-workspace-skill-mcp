@@ -73,6 +73,8 @@ export interface ExportToPathOptions {
     name: string;
     /** 宿主上的目标目录（skill 以 `<name>.md` 或 `<name>/` 落在其内）。 */
     destDir: string;
+    /** 调用方已校验的源布局；省略时重新探测。 */
+    format?: SkillFormat;
     overwrite?: boolean;
 }
 /**
@@ -85,4 +87,4 @@ export declare function exportToPath(options: ExportToPathOptions): Promise<Tran
  * flat ⇒ 单文件清单；directory ⇒ 递归收集 `<root>/<name>/` 下所有文件
  * （相对路径 posix 化）。
  */
-export declare function exportSkillFiles(root: string, name: string): Promise<TransferResult>;
+export declare function exportSkillFiles(root: string, name: string, explicitFormat?: SkillFormat): Promise<TransferResult>;

@@ -10,7 +10,7 @@ import { readdir, stat } from "node:fs/promises";
 import type { Dirent } from "node:fs";
 import { join } from "node:path";
 
-import { deleteSkill, detectFormat, listResources, readSkill, writeSkill } from "./disk.js";
+import { deleteSkill, detectFormat, listResources, prepareSkillTarget, readSkill, writeSkill } from "./disk.js";
 import { isSkillName, validateSpec } from "./validate.js";
 import type { SkillFormat, SkillSpec } from "./types.js";
 
@@ -61,18 +61,16 @@ export async function createSkill(options: CreateOptions): Promise<CreateResult>
   const validation = validateSpec(options.spec);
   if (!validation.ok) return { ok: false, errors: validation.errors };
 
-  const existing = await detectFormat(options.root, options.spec.name);
-  if (existing !== undefined && existing !== options.format) {
-    return {
-      ok: false,
-      errors: [`skill "${options.spec.name}" already exists in a different format (${existing})`],
-    };
-  }
-  if (existing !== undefined && options.overwrite !== true) {
-    return { ok: false, errors: [`skill "${options.spec.name}" already exists`], existed: true };
-  }
+  const prepared = await prepareSkillTarget(
+    options.root,
+    options.spec.name,
+    options.format,
+    options.overwrite,
+    { rejectFormatChange: true },
+  );
+  if (!prepared.ok) return { ok: false, errors: prepared.errors, existed: prepared.existed };
   const path = await writeSkill(options.root, options.spec.name, options.format, options.spec, options.body);
-  return { ok: true, path, existed: existing !== undefined };
+  return { ok: true, path, existed: prepared.existed };
 }
 
 /** 更新 skill 的入参。 */
@@ -103,10 +101,14 @@ export async function updateSkill(options: UpdateOptions): Promise<CreateResult>
 }
 
 /** 删除 skill；目标不存在或名称非法时返回错误信息而不是抛异常。 */
-export async function removeSkill(root: string, name: string): Promise<{ ok: boolean; errors?: string[] }> {
+export async function removeSkill(
+  root: string,
+  name: string,
+  format?: SkillFormat,
+): Promise<{ ok: boolean; errors?: string[] }> {
   const rejected = nameGuard(name, "remove");
   if (rejected !== undefined) return rejected;
-  const format = await detectFormat(root, name);
+  format ??= await detectFormat(root, name);
   if (format === undefined) return { ok: false, errors: [`skill "${name}" not found`] };
   await deleteSkill(root, name, format);
   return { ok: true };
@@ -116,6 +118,8 @@ export async function removeSkill(root: string, name: string): Promise<{ ok: boo
 export interface SetEnabledOptions {
   root: string;
   name: string;
+  /** 调用方已校验的布局；省略时重新探测。 */
+  format?: SkillFormat;
   /**
    * true = 完全启用；false = 完全禁用。
    *
@@ -131,6 +135,8 @@ export interface SetEnabledOptions {
 export interface SetInvocationOptions {
   root: string;
   name: string;
+  /** 调用方已校验的布局；省略时重新探测。 */
+  format?: SkillFormat;
   /**
    * 期望的调用策略：模型（agent 自动触发）与用户（输入框 `/name` 口令）
    * 两个方向分别开关。启用的一方对应的 frontmatter 键被清除，禁用的一方
@@ -151,7 +157,7 @@ export interface SetInvocationOptions {
 export async function setSkillInvocation(options: SetInvocationOptions): Promise<{ ok: boolean; errors?: string[] }> {
   const rejected = nameGuard(options.name, "setInvocation");
   if (rejected !== undefined) return rejected;
-  const format = await detectFormat(options.root, options.name);
+  const format = options.format ?? await detectFormat(options.root, options.name);
   if (format === undefined) return { ok: false, errors: [`skill "${options.name}" not found`] };
   const parsed = await readSkill(options.root, options.name, format);
   if (parsed === undefined) return { ok: false, errors: [`skill "${options.name}" could not be parsed`] };
@@ -171,6 +177,7 @@ export async function setSkillEnabled(options: SetEnabledOptions): Promise<{ ok:
   return setSkillInvocation({
     root: options.root,
     name: options.name,
+    format: options.format,
     modelInvocable: options.enabled === true,
     userInvocable: options.enabled === true,
   });
@@ -191,10 +198,14 @@ export interface ReadResult {
  * 读取 skill 详情：探测布局 → 解析文件 → （directory 布局）列出资源。
  * 目标缺失或解析失败时返回带错误信息的 ok: false。
  */
-export async function readSkillDetail(root: string, name: string): Promise<ReadResult> {
+export async function readSkillDetail(
+  root: string,
+  name: string,
+  format?: SkillFormat,
+): Promise<ReadResult> {
   const rejected = nameGuard<ReadResult>(name, "read");
   if (rejected !== undefined) return rejected;
-  const format = await detectFormat(root, name);
+  format ??= await detectFormat(root, name);
   if (format === undefined) return { ok: false, errors: [`skill "${name}" not found`] };
   const parsed = await readSkill(root, name, format);
   if (parsed === undefined) return { ok: false, errors: [`skill "${name}" could not be parsed`] };

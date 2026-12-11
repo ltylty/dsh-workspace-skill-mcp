@@ -16,7 +16,7 @@
 import { cp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
-import { deleteSkill, detectFormat, parseSkill, skillFilePath } from "./disk.js";
+import { detectFormat, parseSkill, prepareSkillTarget, skillFilePath } from "./disk.js";
 import { isSkillName } from "./validate.js";
 import type { SkillFormat } from "./types.js";
 
@@ -87,8 +87,8 @@ export async function installFromPath(options: InstallFromPathOptions): Promise<
     return { ok: false, errors: [`invalid skill name "${name}" in source frontmatter`] };
   }
 
-  const conflict = await resolveConflict(options.root, name, options.overwrite);
-  if (conflict.errors !== undefined) return { ok: false, errors: conflict.errors, name, existed: true };
+  const conflict = await prepareSkillTarget(options.root, name, format, options.overwrite);
+  if (!conflict.ok) return { ok: false, errors: conflict.errors, name, existed: conflict.existed };
 
   if (format === "directory") {
     const targetDir = join(options.root, name);
@@ -165,8 +165,8 @@ export async function installFromFiles(options: InstallFromFilesOptions): Promis
     return { ok: false, errors: [`invalid skill name "${name}" in uploaded frontmatter`] };
   }
 
-  const conflict = await resolveConflict(options.root, name, options.overwrite);
-  if (conflict.errors !== undefined) return { ok: false, errors: conflict.errors, name, existed: true };
+  const conflict = await prepareSkillTarget(options.root, name, format, options.overwrite);
+  if (!conflict.ok) return { ok: false, errors: conflict.errors, name, existed: conflict.existed };
 
   // 落盘：flat 只写 skill 文件本身（文件名以权威名称为准）；directory 把
   // 整个清单写进 `<root>/<name>/`。
@@ -191,6 +191,8 @@ export interface ExportToPathOptions {
   name: string;
   /** 宿主上的目标目录（skill 以 `<name>.md` 或 `<name>/` 落在其内）。 */
   destDir: string;
+  /** 调用方已校验的源布局；省略时重新探测。 */
+  format?: SkillFormat;
   overwrite?: boolean;
 }
 
@@ -202,7 +204,7 @@ export async function exportToPath(options: ExportToPathOptions): Promise<Transf
   if (!isSkillName(options.name)) {
     return { ok: false, errors: [`invalid skill name "${options.name}"`] };
   }
-  const format = await detectFormat(options.root, options.name);
+  const format = options.format ?? await detectFormat(options.root, options.name);
   if (format === undefined) return { ok: false, errors: [`skill "${options.name}" not found`] };
 
   const target = format === "flat" ? join(options.destDir, `${options.name}.md`) : join(options.destDir, options.name);
@@ -227,11 +229,15 @@ export async function exportToPath(options: ExportToPathOptions): Promise<Transf
  * flat ⇒ 单文件清单；directory ⇒ 递归收集 `<root>/<name>/` 下所有文件
  * （相对路径 posix 化）。
  */
-export async function exportSkillFiles(root: string, name: string): Promise<TransferResult> {
+export async function exportSkillFiles(
+  root: string,
+  name: string,
+  explicitFormat?: SkillFormat,
+): Promise<TransferResult> {
   if (!isSkillName(name)) {
     return { ok: false, errors: [`invalid skill name "${name}"`] };
   }
-  const format = await detectFormat(root, name);
+  const format = explicitFormat ?? await detectFormat(root, name);
   if (format === undefined) return { ok: false, errors: [`skill "${name}" not found`] };
 
   if (format === "flat") {
@@ -258,18 +264,6 @@ async function collectFiles(baseDir: string, dir: string, out: TransferFile[]): 
       out.push({ path: relative, content: data.toString("base64") });
     }
   }
-}
-
-/**
- * 安装前的冲突处理：目标根已有同名 skill 时，未要求覆盖 ⇒ 返回错误；
- * 要求覆盖 ⇒ 先按旧布局删除（避免 flat/directory 两种形态残留并存）。
- */
-async function resolveConflict(root: string, name: string, overwrite: boolean | undefined): Promise<{ errors?: string[]; existed: boolean }> {
-  const existing = await detectFormat(root, name);
-  if (existing === undefined) return { existed: false };
-  if (overwrite !== true) return { errors: [`skill "${name}" already exists`], existed: true };
-  await deleteSkill(root, name, existing);
-  return { existed: true };
 }
 
 /** 上传相对路径的防穿越校验；合法返回 undefined，非法返回错误文案。 */

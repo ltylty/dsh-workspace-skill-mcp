@@ -1,13 +1,14 @@
 /**
  * Capability Panel 的 React 视图（侧栏底部按钮弹出的浮层面板）。
  *
- * 根容器按能力域分 Tab：
- *   - Skills：当前工作区项目级技能（`<项目根>/.agents/skills`）；
- *   - MCP：当前工作区项目级 `.mcp.json` 的 server 管理，带实时挂载状态
- *     （见 `mcp-panel.tsx`）。
+ * 面板当前只有一个能力域：
+ *   - Skills：当前工作区项目级技能（`<项目根>/.agents/skills`）。
+ *
+ * 项目级 MCP 管理已整体移除（stdio 条目会在宿主进程内以 operator 身份执行，
+ * 与多租户模型冲突），见 `remote.ts` 的说明。
  *
  * 工作区在左侧平铺为导航列表（不用下拉），默认高亮当前会话的工作区；
- * 点击任一行即把面板切换到该工作区，技能 / MCP 两个域共用同一选择。
+ * 点击任一行即把面板切换到该工作区。
  *
  * @module dsh-workspace-skill-mcp/client/panel
  */

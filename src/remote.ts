@@ -4,9 +4,27 @@
  *   - 宿主端：在 `webServer` 上挂 `/capability-panel` 前缀路由；
  *   - 客户端：`ctx.get("connection").rpc.call("/capability-panel", endpoint, payload, signal)`。
  *
- * handler 签名是 `(endpoint, payload, signal) -> value`。endpoint 按域前缀
- * 命名：`skills.*` / `mcp.*`，二者都只作用于当前工作区的项目级配置。
+ * handler 签名是 `(endpoint, payload, request) -> value`。endpoint 按域前缀
+ * 命名，当前只有 `skills.*` 一个域（MCP 域已整体移除，见下方说明）。
  * 所有返回值统一包一层 {@link RpcResult} 信封。
+ *
+ * ## 为什么 MCP 域被移除
+ *
+ * 项目级 MCP 配置（`<项目根>/.mcp.json`）的 stdio 条目会被 `dsh-mcp-client`
+ * 以 `StdioClientTransport` **在宿主进程里以 operator 身份执行任意命令**，
+ * 而 `.mcp.json` 本身位于租户可写的项目目录内。这条链路与多租户模型天然
+ * 冲突：任何能让租户写入该文件的路径，都等于让租户拿到宿主 root。
+ *
+ * 因此整件事从入口到执行全部移除：没有 `mcp.*` endpoint，不再构造 MCP
+ * 管理器，也**不再监听 `agent/created` 去挂载**——后者是关键，只要 loader
+ * 还在跑，磁盘上既有的 `.mcp.json` 依然会被读取并执行。
+ *
+ * ## 身份
+ *
+ * `/capability-panel` 是插件自有的 `webServer` 前缀路由，**不经过**
+ * `connection/request` waterfall（那条只挂在 `dsh-client-connection` 自己的
+ * `/api` 路由上）。所以这里把**原始 request** 传给各域服务，由它们在真正
+ * 触盘之前用 `connection.currentUser(request)` 解析身份并校验工作区归属。
  *
  * @module dsh-workspace-skill-mcp/remote
  */
@@ -36,37 +54,34 @@ function failure(errors: readonly string[]): RpcResult {
   return { ok: true, value: { ok: false, errors: [...errors] } };
 }
 
-/** 被路由的服务形状（各域的方法签名）。 */
+/** 被路由的服务形状（当前只有 skills 域）。 */
 export interface PanelRpcService {
   skills: {
-    list(cwd?: string): Promise<unknown>;
-    read(input: unknown): Promise<unknown>;
-    create(input: unknown): Promise<unknown>;
-    update(input: unknown): Promise<unknown>;
-    remove(input: unknown): Promise<unknown>;
-    setEnabled(input: unknown): Promise<unknown>;
-    setInvocation(input: unknown): Promise<unknown>;
+    list(cwd?: string, request?: unknown): Promise<unknown>;
+    read(input: unknown, request?: unknown): Promise<unknown>;
+    create(input: unknown, request?: unknown): Promise<unknown>;
+    update(input: unknown, request?: unknown): Promise<unknown>;
+    remove(input: unknown, request?: unknown): Promise<unknown>;
+    setEnabled(input: unknown, request?: unknown): Promise<unknown>;
+    setInvocation(input: unknown, request?: unknown): Promise<unknown>;
     sources(): Promise<unknown>;
-    install(input: unknown): Promise<unknown>;
-    export(input: unknown): Promise<unknown>;
-  };
-  mcp: {
-    list(cwd?: string): Promise<unknown>;
-    upsert(input: unknown): Promise<unknown>;
-    remove(input: unknown): Promise<unknown>;
-    setEnabled(input: unknown): Promise<unknown>;
-    status(cwd?: string): unknown;
+    install(input: unknown, request?: unknown): Promise<unknown>;
+    export(input: unknown, request?: unknown): Promise<unknown>;
   };
 }
 
 /**
  * 把 `(endpoint, payload)` 路由到服务并规范化结果。
- * 从 payload 里解析可选的 `cwd`（限定项目作用域）。
+ *
+ * `request` 会原样透传给域服务，用于解析调用者身份。域服务在入口处做工作区
+ * 归属校验——**校验不在这里**，因为路由表是个 switch，新增 endpoint 容易漏，
+ * 而每个 endpoint 最终都要经过域方法。
  */
 export async function handleEndpoint(
   service: PanelRpcService,
   endpoint: string,
   payload: unknown,
+  request?: unknown,
   _signal?: AbortSignal,
 ): Promise<RpcResult> {
   const p = (payload ?? {}) as Record<string, unknown>;
@@ -74,35 +89,33 @@ export async function handleEndpoint(
   try {
     switch (endpoint) {
       case "skills.list":
-        return { ok: true, value: await service.skills.list(cwd) };
+        return { ok: true, value: await service.skills.list(cwd, request) };
       case "skills.read":
-        return { ok: true, value: await service.skills.read(p) };
+        return { ok: true, value: await service.skills.read(p, request) };
       case "skills.create":
-        return { ok: true, value: await service.skills.create(p) };
+        return { ok: true, value: await service.skills.create(p, request) };
       case "skills.update":
-        return { ok: true, value: await service.skills.update(p) };
+        return { ok: true, value: await service.skills.update(p, request) };
       case "skills.remove":
-        return { ok: true, value: await service.skills.remove(p) };
+        return { ok: true, value: await service.skills.remove(p, request) };
       case "skills.setEnabled":
-        return { ok: true, value: await service.skills.setEnabled(p) };
+        return { ok: true, value: await service.skills.setEnabled(p, request) };
       case "skills.setInvocation":
-        return { ok: true, value: await service.skills.setInvocation(p) };
+        return { ok: true, value: await service.skills.setInvocation(p, request) };
       case "skills.sources":
         return { ok: true, value: await service.skills.sources() };
       case "skills.install":
-        return { ok: true, value: await service.skills.install(p) };
+        return { ok: true, value: await service.skills.install(p, request) };
       case "skills.export":
-        return { ok: true, value: await service.skills.export(p) };
+        return { ok: true, value: await service.skills.export(p, request) };
+      // `mcp.*` 已移除。显式列出这些 case 而不只依赖 default，是为了让
+      // "曾经存在过的 endpoint 现在明确不存在"这件事在代码里可读。
       case "mcp.list":
-        return { ok: true, value: await service.mcp.list(cwd) };
       case "mcp.upsert":
-        return { ok: true, value: await service.mcp.upsert(p) };
       case "mcp.remove":
-        return { ok: true, value: await service.mcp.remove(p) };
       case "mcp.setEnabled":
-        return { ok: true, value: await service.mcp.setEnabled(p) };
       case "mcp.status":
-        return { ok: true, value: service.mcp.status(cwd) };
+        return failure([`endpoint "${endpoint}" was removed: project MCP configuration is not managed by this plugin`]);
       default:
         return failure([`unknown endpoint "${endpoint}"`]);
     }
@@ -125,9 +138,13 @@ export async function handleEndpoint(
  * 线上信封与 `dsh-client-connection` 客户端一致：请求
  * `{ type: "client-request", rpcId, method, payload }`，响应
  * `{ type: "server-response", rpcId, result }`。
+ *
+ * 注意 `requestRejection` 只回答"是否已登录"，**不提供身份**：它返回的 peer
+ * 是全进程共享的同一个 `browserPeer`。租户隔离由各域服务在入口处完成。
  */
 export function mountRpcChannel(ctx: any, service: PanelRpcService) {
-  const handler = (endpoint: string, payload: unknown) => handleEndpoint(service, endpoint, payload);
+  const handler = (endpoint: string, payload: unknown, request: unknown) =>
+    handleEndpoint(service, endpoint, payload, request);
 
   if (typeof ctx.inject !== "function") {
     ctx.logger?.warn?.("capability-panel: `ctx.inject` unavailable; host RPC channel not mounted");
@@ -176,7 +193,10 @@ function endpointFromPath(pathname: string): string | undefined {
  * `{ type: "client-request", rpcId, method, payload }`，最后以
  * `{ type: "server-response", rpcId, result }` 回写。
  */
-function createChannelRoute(connection: any, handler: (endpoint: string, payload: unknown) => Promise<RpcResult>) {
+function createChannelRoute(
+  connection: any,
+  handler: (endpoint: string, payload: unknown, request: unknown) => Promise<RpcResult>,
+) {
   const respond = (res: any, body: unknown) => {
     const payload = JSON.stringify(body);
     res.writeHead(200, { "content-type": "application/json", "content-length": Buffer.byteLength(payload) });
@@ -250,7 +270,8 @@ function createChannelRoute(connection: any, handler: (endpoint: string, payload
     }
 
     try {
-      respond(res, { type: "server-response", rpcId: body.rpcId, result: await handler(endpoint, body.payload) });
+      // `req` 透传给域服务：它是解析调用者身份的唯一凭据来源。
+      respond(res, { type: "server-response", rpcId: body.rpcId, result: await handler(endpoint, body.payload, req) });
     } catch (error) {
       res.writeHead(500);
       res.end(`handler failure: ${String(error)}`);

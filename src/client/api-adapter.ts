@@ -1,7 +1,7 @@
 /**
  * `CapabilityPanelApi` 的 Web 客户端适配器：每个调用都走插件自有 RPC 通道
  * （`/capability-panel`，见 channel.ts），endpoint 按域前缀命名
- * （`skills.*` / `mcp.*`，见 remote.ts 的路由表）。
+ * （`skills.*`，见 remote.ts 的路由表）。
  *
  * 这里负责：包上信封 → 调用通道 → 解信封（失败抛错）→ 把宿主返回的
  * 普通对象投影成客户端类型。
@@ -12,13 +12,10 @@
 import { CHANNEL } from "../channel.js";
 import type {
   CapabilityPanelApi,
-  ClientMcpList,
-  ClientMcpStatus,
   ClientSkillDetail,
   ClientSkillSummary,
   CreateSkillInput,
   InstallResult,
-  McpUpsertInput,
   SkillLibraryView,
   WorkspaceOption,
 } from "./api.js";
@@ -157,37 +154,6 @@ export function createPanelApi(deps: AdapterDeps): CapabilityPanelApi {
       async exportToPath(input) {
         const cwd = deps.currentWorkspaceCwd();
         return unwrap(await rpc("skills.export", { ...input, cwd })) as { ok: true } | { ok: false; errors: string[] };
-      },
-    },
-
-    mcp: {
-      async list(): Promise<ClientMcpList> {
-        const cwd = deps.currentWorkspaceCwd();
-        const result = await rpc("mcp.list", { cwd });
-        if (!result.ok) throw new Error(result.errors.join("; "));
-        return result.value as ClientMcpList;
-      },
-
-      async upsert(input: McpUpsertInput) {
-        const cwd = deps.currentWorkspaceCwd();
-        return rpc("mcp.upsert", { ...input, cwd });
-      },
-
-      async remove(input) {
-        const cwd = deps.currentWorkspaceCwd();
-        return rpc("mcp.remove", { ...input, cwd });
-      },
-
-      async setEnabled(input) {
-        const cwd = deps.currentWorkspaceCwd();
-        return rpc("mcp.setEnabled", { ...input, cwd });
-      },
-
-      async status(): Promise<ClientMcpStatus[]> {
-        const cwd = deps.currentWorkspaceCwd();
-        const result = await rpc("mcp.status", { cwd });
-        if (!result.ok) throw new Error(result.errors.join("; "));
-        return result.value as ClientMcpStatus[];
       },
     },
 

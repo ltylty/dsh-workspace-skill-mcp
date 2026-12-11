@@ -47,7 +47,7 @@ export interface UpdateOptions {
 /** 更新 skill：校验 spec 与名称，探测（或显式指定）布局后整体覆盖写回。 */
 export declare function updateSkill(options: UpdateOptions): Promise<CreateResult>;
 /** 删除 skill；目标不存在或名称非法时返回错误信息而不是抛异常。 */
-export declare function removeSkill(root: string, name: string): Promise<{
+export declare function removeSkill(root: string, name: string, format?: SkillFormat): Promise<{
     ok: boolean;
     errors?: string[];
 }>;
@@ -55,6 +55,8 @@ export declare function removeSkill(root: string, name: string): Promise<{
 export interface SetEnabledOptions {
     root: string;
     name: string;
+    /** 调用方已校验的布局；省略时重新探测。 */
+    format?: SkillFormat;
     /**
      * true = 完全启用；false = 完全禁用。
      *
@@ -69,6 +71,8 @@ export interface SetEnabledOptions {
 export interface SetInvocationOptions {
     root: string;
     name: string;
+    /** 调用方已校验的布局；省略时重新探测。 */
+    format?: SkillFormat;
     /**
      * 期望的调用策略：模型（agent 自动触发）与用户（输入框 `/name` 口令）
      * 两个方向分别开关。启用的一方对应的 frontmatter 键被清除，禁用的一方
@@ -111,7 +115,7 @@ export interface ReadResult {
  * 读取 skill 详情：探测布局 → 解析文件 → （directory 布局）列出资源。
  * 目标缺失或解析失败时返回带错误信息的 ok: false。
  */
-export declare function readSkillDetail(root: string, name: string): Promise<ReadResult>;
+export declare function readSkillDetail(root: string, name: string, format?: SkillFormat): Promise<ReadResult>;
 /**
  * 列出某个根目录下磁盘上已有的全部 skill（flat 的 `<name>.md` +
  * directory 的 `<name>/SKILL.md`），按名称排序。

@@ -1,0 +1,3416 @@
+diff --git a/package.json b/package.json
+index bec2ae3..268b750 100644
+--- a/package.json
++++ b/package.json
+@@ -46,7 +46,8 @@
+     "host": "tsc -p tsconfig.json",
+     "bundle": "tsdown",
+     "watch": "tsc -p tsconfig.json --watch",
+-    "typecheck": "tsc --noEmit"
++    "typecheck": "tsc --noEmit",
++    "test": "npm run host && node --test test/workspace-guard.test.mjs test/skills-authz.test.mjs test/root-escape.test.mjs test/round2-hardening.test.mjs"
+   },
+   "peerDependencies": {
+     "@deepseek-ai/cordis": "~4.0.4",
+diff --git a/src/channel.ts b/src/channel.ts
+index 5b18603..66c7fd5 100644
+--- a/src/channel.ts
++++ b/src/channel.ts
+@@ -1,7 +1,7 @@
+ /**
+  * RPC 通道名常量——宿主端与浏览器端共享的唯一通道标识。
+  *
+- * 面板的宿主服务（skills / mcp 两个域）与浏览器客户端之间不开放插件的
++ * 面板的宿主服务（skills 域）与浏览器客户端之间不开放插件的
+  * `/api` 单次路由表（见 remote.ts 的详细说明），统一走这条泛型通道通信：
+  *
+  *   - 宿主端：在 `webServer` 上挂前缀路由（见 remote.ts 的 mountRpcChannel，
+diff --git a/src/client.ts b/src/client.ts
+index b73d343..75c7df5 100644
+--- a/src/client.ts
++++ b/src/client.ts
+@@ -27,7 +27,6 @@ const PANEL_ID = "workspace-skills";
+ const zh = {
+   "panel.title": "工作区技能",
+   "panel.domain.skills": "技能",
+-  "panel.domain.mcp": "MCP",
+   "panel.search": "搜索…",
+   "panel.loading": "加载中…",
+   "panel.empty": "没有匹配项。",
+@@ -38,7 +37,6 @@ const zh = {
+ const en: Record<keyof typeof zh, string> = {
+   "panel.title": "Workspace Skills",
+   "panel.domain.skills": "Skills",
+-  "panel.domain.mcp": "MCP",
+   "panel.search": "Search…",
+   "panel.loading": "Loading…",
+   "panel.empty": "Nothing matches.",
+diff --git a/src/client/api-adapter.ts b/src/client/api-adapter.ts
+index f674fcf..09c9a48 100644
+--- a/src/client/api-adapter.ts
++++ b/src/client/api-adapter.ts
+@@ -1,7 +1,7 @@
+ /**
+  * `CapabilityPanelApi` 的 Web 客户端适配器：每个调用都走插件自有 RPC 通道
+  * （`/capability-panel`，见 channel.ts），endpoint 按域前缀命名
+- * （`skills.*` / `mcp.*`，见 remote.ts 的路由表）。
++ * （`skills.*`，见 remote.ts 的路由表）。
+  *
+  * 这里负责：包上信封 → 调用通道 → 解信封（失败抛错）→ 把宿主返回的
+  * 普通对象投影成客户端类型。
+@@ -12,13 +12,10 @@
+ import { CHANNEL } from "../channel.js";
+ import type {
+   CapabilityPanelApi,
+-  ClientMcpList,
+-  ClientMcpStatus,
+   ClientSkillDetail,
+   ClientSkillSummary,
+   CreateSkillInput,
+   InstallResult,
+-  McpUpsertInput,
+   SkillLibraryView,
+   WorkspaceOption,
+ } from "./api.js";
+@@ -160,37 +157,6 @@ export function createPanelApi(deps: AdapterDeps): CapabilityPanelApi {
+       },
+     },
+ 
+-    mcp: {
+-      async list(): Promise<ClientMcpList> {
+-        const cwd = deps.currentWorkspaceCwd();
+-        const result = await rpc("mcp.list", { cwd });
+-        if (!result.ok) throw new Error(result.errors.join("; "));
+-        return result.value as ClientMcpList;
+-      },
+-
+-      async upsert(input: McpUpsertInput) {
+-        const cwd = deps.currentWorkspaceCwd();
+-        return rpc("mcp.upsert", { ...input, cwd });
+-      },
+-
+-      async remove(input) {
+-        const cwd = deps.currentWorkspaceCwd();
+-        return rpc("mcp.remove", { ...input, cwd });
+-      },
+-
+-      async setEnabled(input) {
+-        const cwd = deps.currentWorkspaceCwd();
+-        return rpc("mcp.setEnabled", { ...input, cwd });
+-      },
+-
+-      async status(): Promise<ClientMcpStatus[]> {
+-        const cwd = deps.currentWorkspaceCwd();
+-        const result = await rpc("mcp.status", { cwd });
+-        if (!result.ok) throw new Error(result.errors.join("; "));
+-        return result.value as ClientMcpStatus[];
+-      },
+-    },
+-
+     workspaceLabel() {
+       return deps.currentWorkspaceCwd() ?? "（无工作区）";
+     },
+diff --git a/src/client/api.ts b/src/client/api.ts
+index 9fe4a83..807bcc4 100644
+--- a/src/client/api.ts
++++ b/src/client/api.ts
+@@ -11,7 +11,6 @@
+  */
+ 
+ import type { SkillFormat, SkillSpec } from "../skills/types.js";
+-import type { McpServerEntry } from "../mcp/types.js";
+ 
+ // ---------------------------------------------------------------------------
+ // Skills 域
+@@ -134,58 +133,6 @@ export interface SkillsApi {
+   exportToPath(input: SkillRef & { destDir: string; overwrite?: boolean }): Promise<OpResult>;
+ }
+ 
+-// ---------------------------------------------------------------------------
+-// MCP 域
+-// ---------------------------------------------------------------------------
+-
+-/** 面板视角的一条 MCP server。 */
+-export interface ClientMcpServer {
+-  key: string;
+-  serverName: string;
+-  transport: "stdio" | "http";
+-  enabled: boolean;
+-  summary: string;
+-  entry: McpServerEntry;
+-  filePath: string;
+-}
+-
+-/** 列表结果：servers + 非致命的读取错误。 */
+-export interface ClientMcpList {
+-  servers: ClientMcpServer[];
+-  errors: string[];
+-}
+-
+-/** 一条 server 在一个 session 内的挂载状态。 */
+-export interface ClientMcpMount {
+-  key: string;
+-  serverName: string;
+-  state: "mounted" | "failed" | "conflict";
+-  error?: string;
+-}
+-
+-/** 一个 session 的挂载状态视图。 */
+-export interface ClientMcpStatus {
+-  sessionId: string;
+-  projectRoot?: string;
+-  servers: ClientMcpMount[];
+-}
+-
+-/** 新增/更新一条 server 的入参。 */
+-export interface McpUpsertInput {
+-  key: string;
+-  entry: McpServerEntry;
+-}
+-
+-/** MCP 域的面板 API。 */
+-export interface McpApi {
+-  list(): Promise<ClientMcpList>;
+-  upsert(input: McpUpsertInput): Promise<OpResult>;
+-  remove(input: { key: string }): Promise<OpResult>;
+-  setEnabled(input: { key: string; enabled: boolean }): Promise<OpResult>;
+-  /** 当前项目下各 session 的实时挂载状态。 */
+-  status(): Promise<ClientMcpStatus[]>;
+-}
+-
+ // ---------------------------------------------------------------------------
+ // 面板根
+ // ---------------------------------------------------------------------------
+@@ -200,7 +147,6 @@ export interface WorkspaceOption {
+ /** 面板需要的全部宿主能力，传输无关。 */
+ export interface CapabilityPanelApi {
+   skills: SkillsApi;
+-  mcp: McpApi;
+   /** 当前面板定位到的工作区目录（默认当前工作区；无工作区时为占位文案）。 */
+   workspaceLabel(): string;
+   /** 工作区下拉框可用的列表。 */
+diff --git a/src/client/mcp-common.ts b/src/client/mcp-common.ts
+deleted file mode 100644
+index 8f03a2b..0000000
+--- a/src/client/mcp-common.ts
++++ /dev/null
+@@ -1,58 +0,0 @@
+-/**
+- * MCP 域在客户端面板中使用的挂载状态模型。
+- *
+- *   - `MountInfo` 类型与 `MOUNT_LABEL` 文案；
+- *   - 把多个 session 的挂载状态按 server.key 聚合、取"最差"状态的循环
+- *     （conflict > failed > mounted）。
+- *
+- * @module dsh-workspace-skill-mcp/client/mcp-common
+- */
+-
+-import type { ClientMcpStatus } from "./api.js";
+-
+-/** 面板内聚的挂载状态（脱去 session 维度，按 key 聚合最差状态）。 */
+-export type MountInfo = { state: "mounted" | "failed" | "conflict"; error?: string };
+-
+-/** 挂载状态的展示文案（详情卡"状态"字段与弹层行 tooltip 共用）。 */
+-export const MOUNT_LABEL: Record<MountInfo["state"], string> = {
+-  mounted: "已挂载",
+-  failed: "挂载失败",
+-  conflict: "名称冲突（已被其他会话挂载）",
+-};
+-
+-/**
+- * 聚合多个 session 的挂载状态：同名 server（不同 session）——
+- * **任一 session 已挂载即视为"已挂载"**；没有任何 session 挂载成功时
+- * 才取最差状态（conflict > failed），数字越大代表越需要关注。
+- *
+- * 桥接层按 app（`ctx.root`）预留 `serverName`：同一 server 全应用只允许
+- * 一个 session 挂上，其余 session 再挂同名必报 `already in use`。这是
+- * 预期行为而非故障——若用旧口径（conflict 排最高），只要存在第二个
+- * session，行上就会永远显示"冲突"，即使 server 在首个 session 正常工作
+- * （删除后重加也一样），看起来像删除没生效。
+- *
+- * @param statuses 各 session 的挂载状态视图（来自 api.mcp.status()）
+- * @returns server.key → 聚合后的状态
+- */
+-export function aggregateMounts(statuses: readonly ClientMcpStatus[]): Record<string, MountInfo> {
+-  const byKey: Record<string, MountInfo> = {};
+-  const rank = (state: MountInfo["state"]) => (state === "conflict" ? 2 : state === "failed" ? 1 : 0);
+-  for (const status of statuses) {
+-    for (const mount of status.servers) {
+-      const next: MountInfo = { state: mount.state, ...(mount.error !== undefined ? { error: mount.error } : {}) };
+-      const prev = byKey[mount.key];
+-      if (prev === undefined) {
+-        byKey[mount.key] = next;
+-        continue;
+-      }
+-      if (next.state === "mounted") {
+-        // 有人挂上了，其余 session 的重复冲突/失败只是噪音，直接覆盖。
+-        byKey[mount.key] = next;
+-        continue;
+-      }
+-      if (prev.state === "mounted") continue; // 已有 session 挂载成功，忽略噪音。
+-      if (rank(next.state) > rank(prev.state)) byKey[mount.key] = next;
+-    }
+-  }
+-  return byKey;
+-}
+\ No newline at end of file
+diff --git a/src/client/mcp-panel.tsx b/src/client/mcp-panel.tsx
+deleted file mode 100644
+index c2fe15e..0000000
+--- a/src/client/mcp-panel.tsx
++++ /dev/null
+@@ -1,787 +0,0 @@
+-/**
+- * Capability Panel 的 MCP 域视图。
+- *
+- * 只管理项目级 <项目根>/.mcp.json：列出真实条目，叠加每个 session 的实时
+- * 挂载状态，按搜索词过滤。写入直接落配置文件，宿主在每次写操作后重挂受
+- * 影响 session 的连接。
+- *
+- * @module dsh-workspace-skill-mcp/client/mcp-panel
+- */
+-
+-import { useMemo, useState } from "react";
+-import type { CapabilityPanelApi, ClientMcpServer, McpApi, OpResult } from "./api.js";
+-import { summarizeEntry, transportOf, validateEntry } from "../mcp/entry-util.js";
+-import type { McpServerEntry } from "../mcp/types.js";
+-import { Modal } from "./modal.js";
+-import { SkpSelect } from "./select.js";
+-import { hasWorkspaceLabel, useAsyncList } from "./panel-common.js";
+-import { aggregateMounts, MOUNT_LABEL, type MountInfo } from "./mcp-common.js";
+-import { MCP_PRESETS } from "./mcp-presets.js";
+-
+-/** 行圆点的 tooltip：以启用/禁用为主语义，挂载状态作为补充说明。 */
+-function rowDotTitle(server: ClientMcpServer, mount: MountInfo | undefined): string {
+-  if (!server.enabled) return "已禁用（不挂载）";
+-  if (mount === undefined) return "已启用 · 未挂载到当前会话";
+-  return mount.error !== undefined ? "已启用 · " + MOUNT_LABEL[mount.state] + "：" + mount.error : "已启用 · " + MOUNT_LABEL[mount.state];
+-}
+-
+-/** MCP 视图主组件：状态管理 + 拉取/重拉 + 列表 + 详情/表单。 */
+-export function McpView({ api, workspace }: { api: CapabilityPanelApi; workspace?: string }) {
+-  const mcpApi = api.mcp;
+-  const [opError, setOpError] = useState<string | undefined>(undefined);
+-  const [query, setQuery] = useState("");
+-  const [selected, setSelected] = useState<string | undefined>(undefined);
+-  const [editServer, setEditServer] = useState<ClientMcpServer | undefined>(undefined);
+-  const [addOpen, setAddOpen] = useState(false);
+-  const [confirmDelete, setConfirmDelete] = useState<string | undefined>(undefined);
+-
+-  const { data, loading, error, reload } = useAsyncList(
+-    async () => {
+-      const [list, statuses] = await Promise.all([mcpApi.list(), mcpApi.status().catch(() => [])]);
+-      return { servers: list.servers, listErrors: list.errors, mounts: aggregateMounts(statuses) };
+-    },
+-    [mcpApi, workspace],
+-  );
+-  const servers = data?.servers ?? [];
+-  const listErrors = data?.listErrors ?? [];
+-  const mounts = data?.mounts ?? {};
+-
+-  const visible = useMemo(() => {
+-    const q = query.trim().toLowerCase();
+-    return servers.filter(
+-      (server) => q.length === 0 || server.key.toLowerCase().includes(q) || server.summary.toLowerCase().includes(q),
+-    );
+-  }, [servers, query]);
+-
+-  const selectedServer = servers.find((server) => server.key === selected);
+-  const noWorkspace = !hasWorkspaceLabel(workspace);
+-
+-  /** 执行一次写操作：失败写 opError；成功清错误并重拉列表。返回是否成功。 */
+-  const runOp = async (op: Promise<OpResult>): Promise<boolean> => {
+-    const result = await op;
+-    if (!result.ok) {
+-      setOpError(result.errors.join("; "));
+-      return false;
+-    }
+-    setOpError(undefined);
+-    reload();
+-    return true;
+-  };
+-
+-  /** 启用/禁用切换（写入配置文件，落盘后宿主自动重挂）。 */
+-  const onToggle = (server: ClientMcpServer) => {
+-    void runOp(mcpApi.setEnabled({ key: server.key, enabled: !server.enabled }));
+-  };
+-
+-  /** 删除：第一次点击进入确认态；再次点击才真正删除并清空选中。 */
+-  const onDelete = (server: ClientMcpServer) => {
+-    if (confirmDelete !== server.key) {
+-      setConfirmDelete(server.key);
+-      return;
+-    }
+-    setConfirmDelete(undefined);
+-    void runOp(mcpApi.remove({ key: server.key })).then((ok) => {
+-      if (ok) setSelected(undefined);
+-    });
+-  };
+-
+-  return (
+-    <div className="skp-domain">
+-      <div className="skp-subheader">
+-        <input
+-          className="skp-search"
+-          type="search"
+-          placeholder="搜索 MCP 服务器…"
+-          value={query}
+-          onChange={(e) => setQuery(e.target.value)}
+-        />
+-        <button
+-          type="button"
+-          className="skp-btn skp-btn-primary"
+-          disabled={noWorkspace}
+-          title={noWorkspace ? "需要可写的工作区才能添加" : undefined}
+-          onClick={() => {
+-            setEditServer(undefined);
+-            setSelected(undefined);
+-            setAddOpen(true);
+-          }}
+-        >
+-          + 添加
+-        </button>
+-      </div>
+-
+-      {listErrors.length > 0 && <div className="skp-error">{listErrors.join("\n")}</div>}
+-      {opError && <div className="skp-error">{opError}</div>}
+-      {error && <div className="skp-error">{error}</div>}
+-      {loading && <div className="skp-status">加载中…</div>}
+-
+-      {!loading && (
+-        <div className="skp-body">
+-          <ul className="skp-list">
+-            {visible.map((server) => {
+-              const mount = mounts[server.key];
+-              return (
+-                <li key={server.key}>
+-                  <button
+-                    className={selected === server.key ? "skp-row skp-row-active" : "skp-row"}
+-                    onClick={() => {
+-                      setSelected(server.key);
+-                      setEditServer(undefined);
+-                      setConfirmDelete(undefined);
+-                    }}
+-                  >
+-                    <span className="skp-row-name">
+-                      <span className={"skp-dot " + (server.enabled ? "skp-dot-enabled" : "")} title={rowDotTitle(server, mount)} />
+-                      {server.key}
+-                    </span>
+-                    <span className="skp-row-meta">
+-                      <span className="skp-tag skp-tag-flat">{server.transport}</span>
+-                      {!server.enabled && <span className="skp-tag skp-tag-readonly">已禁用</span>}
+-                      {server.enabled && mount?.state === "failed" && <span className="skp-tag skp-tag-error">挂载失败</span>}
+-                      {server.enabled && mount?.state === "conflict" && <span className="skp-tag skp-tag-warn">冲突</span>}
+-                    </span>
+-                    <span className="skp-row-desc">{server.summary}</span>
+-                  </button>
+-                </li>
+-              );
+-            })}
+-            {visible.length === 0 && (
+-              <li className="skp-empty">{noWorkspace ? "当前没有工作区。" : "本项目还没有 MCP 服务器。点「+ 添加」新增。"}</li>
+-            )}
+-          </ul>
+-
+-          <div className="skp-detail">
+-            {selectedServer ? (
+-              <McpDetail
+-                server={selectedServer}
+-                mount={mounts[selectedServer.key]}
+-                confirmingDelete={confirmDelete === selectedServer.key}
+-                onEdit={() => setEditServer(selectedServer)}
+-                onToggle={() => onToggle(selectedServer)}
+-                onDelete={() => onDelete(selectedServer)}
+-              />
+-            ) : (
+-              <div className="skp-detail-empty">选择一个服务器查看详情，或新增一个。</div>
+-            )}
+-          </div>
+-        </div>
+-      )}
+-
+-      {addOpen && (
+-        <McpAddDialog
+-          api={mcpApi}
+-          servers={servers}
+-          workspace={workspace}
+-          onClose={() => setAddOpen(false)}
+-          onMutated={() => reload()}
+-        />
+-      )}
+-      {editServer !== undefined && (
+-        <McpEditDialog api={mcpApi} server={editServer} workspace={workspace} onClose={() => setEditServer(undefined)} onSaved={() => reload()} />
+-      )}
+-    </div>
+-  );
+-}
+-
+-// ---------------------------------------------------------------------------
+-// 详情卡片
+-// ---------------------------------------------------------------------------
+-
+-/** 详情卡片：展示条目字段 + 挂载状态 + 写操作。 */
+-function McpDetail({
+-  server,
+-  mount,
+-  confirmingDelete,
+-  onEdit,
+-  onToggle,
+-  onDelete,
+-}: {
+-  server: ClientMcpServer;
+-  mount?: MountInfo;
+-  confirmingDelete: boolean;
+-  onEdit(): void;
+-  onToggle(): void;
+-  onDelete(): void;
+-}) {
+-  return (
+-    <div className="skp-detail-card">
+-      <div className="skp-detail-head">
+-        <h3>{server.key}</h3>
+-      </div>
+-      <div className="skp-detail-actions">
+-        <button
+-          type="button"
+-          className={"skp-btn " + (server.enabled ? "skp-state-on" : "skp-state-off")}
+-          title={server.enabled ? "点击禁用（保留在配置文件中，不挂载）" : "点击启用（写入配置文件并挂载）"}
+-          onClick={onToggle}
+-        >
+-          {server.enabled ? "已启用" : "已禁用"}
+-        </button>
+-        <button type="button" className="skp-btn" onClick={onEdit}>
+-          编辑
+-        </button>
+-        <button
+-          type="button"
+-          className={confirmingDelete ? "skp-btn skp-btn-danger" : "skp-btn skp-btn-danger-ghost"}
+-          title="删除本项目中的这个服务器"
+-          onClick={onDelete}
+-        >
+-          {confirmingDelete ? "确认删除？" : "删除"}
+-        </button>
+-      </div>
+-      <dl className="skp-detail-fields">
+-        <dt>命名空间</dt>
+-        <dd>mcp__{server.serverName}__*</dd>
+-        {server.transport === "stdio" ? (
+-          <>
+-            <dt>命令</dt>
+-            <dd className="skp-path">{server.entry.command}</dd>
+-            {(server.entry.args ?? []).length > 0 && (
+-              <>
+-                <dt>参数</dt>
+-                <dd className="skp-path">{(server.entry.args ?? []).join(" ")}</dd>
+-              </>
+-            )}
+-          </>
+-        ) : (
+-          <>
+-            <dt>URL</dt>
+-            <dd className="skp-path">{server.entry.url}</dd>
+-          </>
+-        )}
+-        <dt>配置文件</dt>
+-        <dd className="skp-path">{server.filePath}</dd>
+-        <dt>状态</dt>
+-        <dd>{mount === undefined ? "未挂载到当前会话" : MOUNT_LABEL[mount.state]}</dd>
+-        {mount?.error !== undefined && (
+-          <>
+-            <dt>错误</dt>
+-            <dd className="skp-path">{mount.error}</dd>
+-          </>
+-        )}
+-      </dl>
+-    </div>
+-  );
+-}
+-
+-// ---------------------------------------------------------------------------
+-// 新增 / 编辑表单
+-// ---------------------------------------------------------------------------
+-
+-/** 新增 / 编辑表单。embedded 为 true 时褪掉卡片外壳。 */
+-function McpForm({
+-  mode,
+-  server,
+-  workspace,
+-  embedded,
+-  actionsClass = "skp-detail-actions",
+-  onCancel,
+-  onSave,
+-}: {
+-  mode: "new" | "edit";
+-  server?: ClientMcpServer;
+-  workspace?: string;
+-  embedded?: boolean;
+-  actionsClass?: string;
+-  onCancel(): void;
+-  onSave(key: string, entry: McpServerEntry): Promise<void>;
+-}) {
+-  const entry = server?.entry ?? {};
+-  const [key, setKey] = useState(server?.key ?? "");
+-  const [transport, setTransport] = useState<"stdio" | "http">(server?.transport ?? "stdio");
+-  const [command, setCommand] = useState(entry.command ?? "");
+-  const [args, setArgs] = useState((entry.args ?? []).join("\n"));
+-  const [env, setEnv] = useState(recordToLines(entry.env));
+-  const [url, setUrl] = useState(entry.url ?? "");
+-  const [headers, setHeaders] = useState(recordToLines(entry.headers));
+-  const [timeoutMs, setTimeoutMs] = useState(entry.timeoutMs !== undefined ? String(entry.timeoutMs) : "");
+-  const [disabled, setDisabled] = useState(entry.disabled === true);
+-  const [errors, setErrors] = useState<string[]>([]);
+-  const [saving, setSaving] = useState(false);
+-
+-  const isNew = mode === "new";
+-  const noWorkspace = !hasWorkspaceLabel(workspace);
+-
+-  /** 客户端前置校验（与宿主的 validateEntry 保持同口径，快速反馈）。 */
+-  const submit = async () => {
+-    const problems: string[] = [];
+-    if (key.trim().length === 0) problems.push("名称不能为空");
+-    if (transport === "stdio" && command.trim().length === 0) problems.push("stdio 服务器需要填写「命令」");
+-    if (transport === "http" && url.trim().length === 0) problems.push("http 服务器需要填写「URL」");
+-    const envRecord = linesToRecord(env, "env", problems);
+-    const headerRecord = linesToRecord(headers, "headers", problems);
+-    const timeout = timeoutMs.trim().length === 0 ? undefined : Number(timeoutMs);
+-    if (timeout !== undefined && (!Number.isFinite(timeout) || timeout <= 0)) problems.push("超时必须是正数（ms）");
+-    if (problems.length > 0) {
+-      setErrors(problems);
+-      return;
+-    }
+-    const next: McpServerEntry =
+-      transport === "stdio"
+-        ? {
+-            type: "stdio",
+-            command: command.trim(),
+-            args: linesToArray(args),
+-            ...(Object.keys(envRecord).length > 0 ? { env: envRecord } : {}),
+-            ...(timeout !== undefined ? { timeoutMs: timeout } : {}),
+-            ...(disabled ? { disabled: true } : {}),
+-          }
+-        : {
+-            type: "http",
+-            url: url.trim(),
+-            ...(Object.keys(headerRecord).length > 0 ? { headers: headerRecord } : {}),
+-            ...(timeout !== undefined ? { timeoutMs: timeout } : {}),
+-            ...(disabled ? { disabled: true } : {}),
+-          };
+-    setSaving(true);
+-    try {
+-      await onSave(key.trim(), next);
+-      setErrors([]);
+-    } catch (error) {
+-      setErrors([error instanceof Error ? error.message : String(error)]);
+-    } finally {
+-      setSaving(false);
+-    }
+-  };
+-
+-  return (
+-    <div className={embedded ? undefined : "skp-detail-card"}>
+-      {!embedded && <h3>{isNew ? "添加 MCP 服务器" : "编辑 " + (server?.key ?? "")}</h3>}
+-      {errors.length > 0 && <div className="skp-error">{errors.join("\n")}</div>}
+-      <div className="skp-form">
+-        <label className="skp-field">
+-          <span className="skp-field-label">名称</span>
+-          <input className="skp-input" value={key} disabled={!isNew} placeholder="github" onChange={(e) => setKey(e.target.value)} />
+-        </label>
+-        <label className="skp-field">
+-          <span className="skp-field-label">传输方式</span>
+-          <select className="skp-input" value={transport} onChange={(e) => setTransport(e.target.value === "http" ? "http" : "stdio")}>
+-            <option value="stdio">stdio（启动本地命令）</option>
+-            <option value="http">http（流式 HTTP 端点）</option>
+-          </select>
+-        </label>
+-        {transport === "stdio" ? (
+-          <>
+-            <label className="skp-field">
+-              <span className="skp-field-label">命令</span>
+-              <input className="skp-input" value={command} placeholder="npx" onChange={(e) => setCommand(e.target.value)} />
+-            </label>
+-            <label className="skp-field">
+-              <span className="skp-field-label">参数（每行一个）</span>
+-              <textarea className="skp-input skp-textarea" value={args} placeholder={"-y\n@modelcontextprotocol/server-github"} onChange={(e) => setArgs(e.target.value)} />
+-            </label>
+-            <label className="skp-field">
+-              <span className="skp-field-label">环境变量（每行 KEY=VALUE）</span>
+-              <textarea className="skp-input skp-textarea" value={env} placeholder={"GITHUB_TOKEN=xxx"} onChange={(e) => setEnv(e.target.value)} />
+-            </label>
+-          </>
+-        ) : (
+-          <>
+-            <label className="skp-field">
+-              <span className="skp-field-label">URL</span>
+-              <input className="skp-input" value={url} placeholder="http://localhost:3000/mcp" onChange={(e) => setUrl(e.target.value)} />
+-            </label>
+-            <label className="skp-field">
+-              <span className="skp-field-label">请求头（每行 KEY=VALUE）</span>
+-              <textarea className="skp-input skp-textarea" value={headers} onChange={(e) => setHeaders(e.target.value)} />
+-            </label>
+-          </>
+-        )}
+-        <label className="skp-field">
+-          <span className="skp-field-label">工具调用超时（ms，可选）</span>
+-          <input className="skp-input" value={timeoutMs} inputMode="numeric" placeholder="60000" onChange={(e) => setTimeoutMs(e.target.value)} />
+-        </label>
+-        <label className="skp-field skp-field-inline">
+-          <input type="checkbox" checked={disabled} onChange={(e) => setDisabled(e.target.checked)} />
+-          <span>禁用（保留在配置文件中，不挂载）</span>
+-        </label>
+-        {isNew && noWorkspace && <div className="skp-error">需要可写的工作区才能添加。</div>}
+-        <div className={actionsClass}>
+-          <button type="button" className="skp-btn skp-btn-primary" disabled={saving || (isNew && noWorkspace)} onClick={() => void submit()}>
+-            {saving ? (isNew ? "添加中…" : "保存中…") : isNew ? "添加" : "保存"}
+-          </button>
+-          <button type="button" className="skp-btn" onClick={onCancel}>
+-            取消
+-          </button>
+-        </div>
+-      </div>
+-    </div>
+-  );
+-}
+-
+-// ---------------------------------------------------------------------------
+-// 添加弹窗（表单 / JSON）
+-// ---------------------------------------------------------------------------
+-
+-/** 添加 MCP 服务器弹窗：表单 / JSON 两种模式。 */
+-function McpAddDialog({
+-  api,
+-  servers,
+-  workspace,
+-  onClose,
+-  onMutated,
+-}: {
+-  api: McpApi;
+-  servers: ClientMcpServer[];
+-  workspace?: string;
+-  onClose(): void;
+-  onMutated(): void;
+-}) {
+-  const [tab, setTab] = useState<"preset" | "form" | "json">("preset");
+-
+-  return (
+-    <Modal title="添加 MCP 服务器" onClose={onClose}>
+-      <div className="skp-tabs" role="tablist">
+-        {(["preset", "form", "json"] as const).map((t) => (
+-          <button
+-            key={t}
+-            role="tab"
+-            aria-selected={tab === t}
+-            className={tab === t ? "skp-tab skp-tab-active" : "skp-tab"}
+-            onClick={() => setTab(t)}
+-          >
+-            {t === "preset" ? "预置" : t === "form" ? "表单" : "JSON"}
+-          </button>
+-        ))}
+-      </div>
+-      <div hidden={tab !== "preset"}>
+-        <McpPresetImport api={api} onClose={onClose} onMutated={onMutated} />
+-      </div>
+-      <div hidden={tab !== "form"}>
+-        <McpForm
+-          mode="new"
+-          workspace={workspace}
+-          embedded
+-          actionsClass="skp-modal-actions"
+-          onCancel={onClose}
+-          onSave={async (key, entry) => {
+-            const result = await api.upsert({ key, entry });
+-            if (!result.ok) throw new Error(result.errors.join("; "));
+-            onMutated();
+-            onClose();
+-          }}
+-        />
+-      </div>
+-      <div hidden={tab !== "json"}>
+-        <McpJsonImport api={api} servers={servers} onClose={onClose} onMutated={onMutated} />
+-      </div>
+-    </Modal>
+-  );
+-}
+-
+-/** 编辑 MCP 服务器弹窗。 */
+-function McpEditDialog({
+-  api,
+-  server,
+-  workspace,
+-  onClose,
+-  onSaved,
+-}: {
+-  api: McpApi;
+-  server: ClientMcpServer;
+-  workspace?: string;
+-  onClose(): void;
+-  onSaved(): void;
+-}) {
+-  return (
+-    <Modal title={"编辑 " + server.key} onClose={onClose}>
+-      <McpForm
+-        mode="edit"
+-        server={server}
+-        workspace={workspace}
+-        embedded
+-        actionsClass="skp-modal-actions"
+-        onCancel={onClose}
+-        onSave={async (key, entry) => {
+-          const result = await api.upsert({ key, entry });
+-          if (!result.ok) throw new Error(result.errors.join("; "));
+-          onSaved();
+-          onClose();
+-        }}
+-      />
+-    </Modal>
+-  );
+-}
+-
+-/**
+- * 预置 MCP 面板：从下拉框选择一个预置，按需填写认证 Header 后一键添加。
+- */
+-function McpPresetImport({ api, onClose, onMutated }: { api: McpApi; onClose(): void; onMutated(): void }) {
+-  const [presetId, setPresetId] = useState(MCP_PRESETS[0]?.id ?? "");
+-  const [token, setToken] = useState("");
+-  const [busy, setBusy] = useState(false);
+-  const [errors, setErrors] = useState<string[]>([]);
+-
+-  const preset = MCP_PRESETS.find((item) => item.id === presetId) ?? MCP_PRESETS[0];
+-  if (preset === undefined) return <div className="skp-error">没有可用的预置 MCP。</div>;
+-
+-  const submit = async () => {
+-    setBusy(true);
+-    setErrors([]);
+-    const entry: McpServerEntry = { ...preset.entry };
+-    if (preset.auth !== undefined) {
+-      entry.headers = { ...(entry.headers ?? {}), [preset.auth.header]: token.trim() };
+-    }
+-    const result = await api.upsert({ key: preset.key, entry });
+-    if (!result.ok) {
+-      setErrors(result.errors);
+-      setBusy(false);
+-      return;
+-    }
+-    onMutated();
+-    onClose();
+-  };
+-
+-  const canSubmit = !busy && (preset.auth === undefined || token.trim().length > 0);
+-
+-  return (
+-    <div className="skp-form">
+-      <label className="skp-field">
+-        <span className="skp-field-label">预置 MCP</span>
+-        <SkpSelect
+-          value={preset.id}
+-          ariaLabel="预置 MCP"
+-          options={MCP_PRESETS.map((item) => ({ value: item.id, label: item.name, hint: item.summary }))}
+-          onChange={setPresetId}
+-        />
+-      </label>
+-
+-      <div className="skp-field">
+-        <span className="skp-field-label">服务地址</span>
+-        <span className="skp-note skp-path">{preset.entry.url}</span>
+-      </div>
+-
+-      {preset.auth !== undefined && (
+-        <label className="skp-field">
+-          <span className="skp-field-label">
+-            {preset.auth.label}（Header: {preset.auth.header}）
+-          </span>
+-          <input
+-            className="skp-input"
+-            type="password"
+-            autoComplete="off"
+-            value={token}
+-            placeholder={preset.auth.placeholder ?? ""}
+-            onChange={(e) => setToken(e.target.value)}
+-          />
+-        </label>
+-      )}
+-
+-      {preset.references !== undefined && preset.references.length > 0 && (
+-        <span className="skp-note">
+-          {preset.references.map((reference, index) => (
+-            <span key={reference.url}>
+-              {index > 0 && " · "}
+-              <a href={reference.url} target="_blank" rel="noreferrer">
+-                {reference.label}
+-              </a>
+-            </span>
+-          ))}
+-        </span>
+-      )}
+-
+-      {errors.length > 0 && <div className="skp-error">{errors.join("\n")}</div>}
+-
+-      <div className="skp-modal-actions">
+-        <button type="button" className="skp-btn" onClick={onClose}>
+-          取消
+-        </button>
+-        <button type="button" className="skp-btn skp-btn-primary" disabled={!canSubmit} onClick={() => void submit()}>
+-          {busy ? "添加中…" : "添加"}
+-        </button>
+-      </div>
+-    </div>
+-  );
+-}
+-
+-/** parseMcpJson 解析出的单个条目（键 + 原始条目）。 */
+-type ParsedMcpEntry = { key: string; entry: McpServerEntry };
+-
+-/**
+- * 解析"添加 MCP 服务器"的 JSON 文本为条目清单。
+- */
+-function parseMcpJson(text: string): { ok: true; entries: ParsedMcpEntry[] } | { ok: false; errors: string[] } {
+-  let data: unknown;
+-  try {
+-    data = JSON.parse(text);
+-  } catch (error) {
+-    return { ok: false, errors: ["JSON 解析失败：" + (error instanceof Error ? error.message : String(error))] };
+-  }
+-  if (data === null || typeof data !== "object" || Array.isArray(data)) {
+-    return { ok: false, errors: ['JSON 顶层必须是对象，例如 { "mcpServers": { … } } 或 { "服务器名": { … } }'] };
+-  }
+-  const root = data as Record<string, unknown>;
+-  if (Object.keys(root).length > 0 && Object.values(root).every((v) => v === null || typeof v !== "object" || Array.isArray(v))) {
+-    return { ok: false, errors: ['看起来是单条服务器条目，缺少名称键；请用 { "服务器名": { … } } 包裹。'] };
+-  }
+-  let servers: unknown;
+-  if (typeof root.mcpServers === "object" && root.mcpServers !== null && !Array.isArray(root.mcpServers)) {
+-    servers = root.mcpServers;
+-  } else if ("mcpServers" in root && Object.keys(root).length === 1) {
+-    return { ok: false, errors: ["「mcpServers」必须是服务器对象映射。"] };
+-  } else {
+-    servers = root;
+-  }
+-  const entries: ParsedMcpEntry[] = [];
+-  const problems: string[] = [];
+-  for (const [key, value] of Object.entries(servers as Record<string, unknown>)) {
+-    if (value === null || typeof value !== "object" || Array.isArray(value)) {
+-      problems.push(key + ": 条目必须是对象");
+-      continue;
+-    }
+-    const entry = value as McpServerEntry;
+-    const entryProblems = validateEntry(key, entry);
+-    if (entryProblems.length > 0) {
+-      problems.push(key + ": " + entryProblems.join("; "));
+-      continue;
+-    }
+-    entries.push({ key, entry });
+-  }
+-  if (problems.length > 0) return { ok: false, errors: problems };
+-  if (entries.length === 0) return { ok: false, errors: ["没有可添加的服务器条目。"] };
+-  return { ok: true, entries };
+-}
+-
+-/** JSON 文本框占位示例（两种形状都能贴）。 */
+-const JSON_PLACEHOLDER = '{\n  "mcpServers": {\n    "github": {\n      "command": "npx",\n      "args": ["-y", "@modelcontextprotocol/server-github"],\n      "env": { "GITHUB_TOKEN": "xxx" }\n    },\n    "web": { "type": "http", "url": "http://localhost:3000/mcp" }\n  }\n}';
+-
+-/**
+- * JSON 批量添加面板：逐条串行 upsert，避免读-改-写竞态。
+- */
+-function McpJsonImport({
+-  api,
+-  servers,
+-  onClose,
+-  onMutated,
+-}: {
+-  api: McpApi;
+-  servers: ClientMcpServer[];
+-  onClose(): void;
+-  onMutated(): void;
+-}) {
+-  const [text, setText] = useState("");
+-  const [overwrite, setOverwrite] = useState(false);
+-  const [busy, setBusy] = useState(false);
+-  const [opErrors, setOpErrors] = useState<string[]>([]);
+-
+-  const parse = useMemo(() => parseMcpJson(text), [text]);
+-
+-  const preview = useMemo(() => {
+-    if (!parse.ok) return undefined;
+-    return parse.entries.map(({ key, entry }) => {
+-      const exists = servers.some((s) => s.key === key);
+-      return { key, entry, exists, overwriting: exists && overwrite, skipped: exists && !overwrite };
+-    });
+-  }, [parse, servers, overwrite]);
+-
+-  const addable = preview?.filter((item) => !item.skipped) ?? [];
+-
+-  const doAdd = async () => {
+-    setBusy(true);
+-    setOpErrors([]);
+-    const failures: string[] = [];
+-    let added = 0;
+-    for (const { key, entry } of addable) {
+-      const result = await api.upsert({ key, entry });
+-      if (result.ok) added += 1;
+-      else failures.push(key + ": " + result.errors.join("; "));
+-    }
+-    onMutated();
+-    if (failures.length > 0) {
+-      setOpErrors(["已添加 " + added + " 个，失败 " + failures.length + " 个：", ...failures]);
+-      setBusy(false);
+-      return;
+-    }
+-    onClose();
+-  };
+-
+-  return (
+-    <div className="skp-form">
+-      <label className="skp-field">
+-        <span className="skp-field-label">JSON 配置</span>
+-        <textarea
+-          className="skp-input skp-textarea skp-json-field"
+-          value={text}
+-          spellCheck={false}
+-          placeholder={JSON_PLACEHOLDER}
+-          onChange={(e) => {
+-            setText(e.target.value);
+-            setOpErrors([]);
+-          }}
+-        />
+-        <span className="skp-note">支持完整 .mcp.json（含 mcpServers 键）或裸服务器映射。</span>
+-      </label>
+-
+-      {!parse.ok && text.trim().length > 0 && <div className="skp-error">{parse.errors.join("\n")}</div>}
+-
+-      {preview !== undefined && preview.length > 0 && (
+-        <div className="skp-field">
+-          <span className="skp-field-label">将添加 {addable.length}/{preview.length} 个</span>
+-          <ul className="skp-import-list">
+-            {preview.map(({ key, entry, overwriting, skipped }) => (
+-              <li key={key} className="skp-import-item">
+-                <span className="skp-import-name">{key}</span>
+-                <span className="skp-tag skp-tag-flat">{transportOf(entry)}</span>
+-                <span className="skp-import-desc">{summarizeEntry(entry)}</span>
+-                <span className={"skp-import-note " + (overwriting ? "skp-import-note-over" : skipped ? "skp-import-note-skip" : "skp-import-note-add")}>
+-                  {overwriting ? "将覆盖" : skipped ? "已存在，跳过" : "将新增"}
+-                </span>
+-              </li>
+-            ))}
+-          </ul>
+-        </div>
+-      )}
+-
+-      <label className="skp-field skp-field-inline">
+-        <input type="checkbox" checked={overwrite} onChange={(e) => setOverwrite(e.target.checked)} />
+-        同名服务器已存在时覆盖
+-      </label>
+-
+-      {opErrors.length > 0 && <div className="skp-error">{opErrors.join("\n")}</div>}
+-
+-      <div className="skp-modal-actions">
+-        <button type="button" className="skp-btn" onClick={onClose}>
+-          取消
+-        </button>
+-        <button type="button" className="skp-btn skp-btn-primary" disabled={busy || addable.length === 0} onClick={() => void doAdd()}>
+-          {busy ? "添加中…" : "添加 " + addable.length + " 个"}
+-        </button>
+-      </div>
+-    </div>
+-  );
+-}
+-
+-// ---------------------------------------------------------------------------
+-// 文本帮助函数（KEY=VALUE 行 ⇄ 记录、一行一个 ⇄ 数组）
+-// ---------------------------------------------------------------------------
+-
+-/** 记录 → 每行 KEY=VALUE 的文本。 */
+-function recordToLines(record: Record<string, string> | undefined): string {
+-  return Object.entries(record ?? {})
+-    .map(([k, v]) => k + "=" + v)
+-    .join("\n");
+-}
+-
+-/** 文本 → 记录；非法行记入 problems 并跳过。 */
+-function linesToRecord(text: string, field: string, problems: string[]): Record<string, string> {
+-  const out: Record<string, string> = {};
+-  for (const rawLine of text.split("\n")) {
+-    const line = rawLine.trim();
+-    if (line.length === 0) continue;
+-    const eq = line.indexOf("=");
+-    if (eq <= 0) {
+-      problems.push(field + "：行「" + line + "」不是 KEY=VALUE 格式");
+-      continue;
+-    }
+-    out[line.slice(0, eq).trim()] = line.slice(eq + 1);
+-  }
+-  return out;
+-}
+-
+-/** 文本 → 参数数组：按行拆分、trim、跳过空行。 */
+-function linesToArray(text: string): string[] {
+-  return text
+-    .split("\n")
+-    .map((line) => line.trim())
+-    .filter((line) => line.length > 0);
+-}
+diff --git a/src/client/mcp-presets.ts b/src/client/mcp-presets.ts
+deleted file mode 100644
+index c94e25f..0000000
+--- a/src/client/mcp-presets.ts
++++ /dev/null
+@@ -1,57 +0,0 @@
+-/**
+- * 「添加 MCP 服务器 → 预置」使用的静态预置清单。
+- *
+- * 每个预置给出一条可直接写入 `.mcp.json` 的条目，并可声明一个需要用户
+- * 手动填写的认证 Header（如腾讯文档的 mcptoken）。
+- *
+- * @module dsh-workspace-skill-mcp/client/mcp-presets
+- */
+-
+-import type { McpServerEntry } from "../mcp/types.js";
+-
+-/** 预置条目需要用户填写的认证信息。 */
+-export interface McpPresetAuth {
+-  /** Header 名（如 Authorization）。 */
+-  header: string;
+-  /** 输入框标签（如 mcptoken）。 */
+-  label: string;
+-  /** 输入框占位提示。 */
+-  placeholder?: string;
+-}
+-
+-/** 一个预置 MCP。 */
+-export interface McpPreset {
+-  id: string;
+-  /** 下拉框展示名。 */
+-  name: string;
+-  /** 下拉框右侧短说明。 */
+-  summary: string;
+-  /** 写入 `.mcp.json` 的键名。 */
+-  key: string;
+-  /** 预置条目（auth 的 Header 值由用户在提交时填写）。 */
+-  entry: McpServerEntry;
+-  /** 需要手动填写的认证 Header。 */
+-  auth?: McpPresetAuth;
+-  /** 授权 / 文档等参考链接。 */
+-  references?: Array<{ label: string; url: string }>;
+-}
+-
+-/** 预置列表（后续可继续追加）。 */
+-export const MCP_PRESETS: McpPreset[] = [
+-  {
+-    id: "tencent-docs",
+-    name: "腾讯文档 MCP",
+-    summary: "腾讯文档开放平台",
+-    key: "tencent-docs",
+-    entry: { type: "http", url: "https://docs.qq.com/openapi/mcp" },
+-    auth: {
+-      header: "Authorization",
+-      label: "mcptoken",
+-      placeholder: "请输入腾讯文档 MCP 的 mcptoken",
+-    },
+-    references: [
+-      { label: "腾讯文档 MCP 授权页", url: "https://docs.qq.com/open/auth/mcp.html" },
+-      { label: "腾讯文档 MCP 使用指南", url: "https://developer.cloud.tencent.com/mcp/server/11803" },
+-    ],
+-  },
+-];
+diff --git a/src/client/panel.tsx b/src/client/panel.tsx
+index 7d6de99..7f16547 100644
+--- a/src/client/panel.tsx
++++ b/src/client/panel.tsx
+@@ -1,13 +1,14 @@
+ /**
+  * Capability Panel 的 React 视图（侧栏底部按钮弹出的浮层面板）。
+  *
+- * 根容器按能力域分 Tab：
+- *   - Skills：当前工作区项目级技能（`<项目根>/.agents/skills`）；
+- *   - MCP：当前工作区项目级 `.mcp.json` 的 server 管理，带实时挂载状态
+- *     （见 `mcp-panel.tsx`）。
++ * 面板当前只有一个能力域：
++ *   - Skills：当前工作区项目级技能（`<项目根>/.agents/skills`）。
++ *
++ * 项目级 MCP 管理已整体移除（stdio 条目会在宿主进程内以 operator 身份执行，
++ * 与多租户模型冲突），见 `remote.ts` 的说明。
+  *
+  * 工作区在左侧平铺为导航列表（不用下拉），默认高亮当前会话的工作区；
+- * 点击任一行即把面板切换到该工作区，技能 / MCP 两个域共用同一选择。
++ * 点击任一行即把面板切换到该工作区。
+  *
+  * @module dsh-workspace-skill-mcp/client/panel
+  */
+@@ -22,25 +23,14 @@ import type {
+   SkillsApi,
+   WorkspaceOption,
+ } from "./api.js";
+-import { McpView } from "./mcp-panel.js";
+ import { Modal } from "./modal.js";
+ import { hasWorkspaceLabel, useAsyncList } from "./panel-common.js";
+ import { locateSkillRoot, rerootEntries, stripCommonTopFolder } from "../shared/skill-locate.js";
+ import { unzip } from "./unzip.js";
+ import { base64ToBytes, buildZip, downloadBytes } from "./zip.js";
+ 
+-/** 域 Tab 的取值。 */
+-type DomainTab = "skills" | "mcp";
+-
+-/** 每个域 Tab 的展示文案。 */
+-const DOMAIN_LABEL: Record<DomainTab, string> = {
+-  skills: "技能",
+-  mcp: "MCP",
+-};
+-
+ /** 面板根组件：头部（标题 + 当前工作区 + 关闭按钮 + 域 Tab）+ 当前域视图。 */
+ export function CapabilityPanel({ api }: { api: CapabilityPanelApi }) {
+-  const [domain, setDomain] = useState<DomainTab>("skills");
+   const [workspace, setWorkspace] = useState<string | undefined>(() => api.workspaceLabel());
+   const [projects, setProjects] = useState(() => api.projects());
+ 
+@@ -72,25 +62,12 @@ export function CapabilityPanel({ api }: { api: CapabilityPanelApi }) {
+   return (
+     <section className="skp-panel" aria-label="工作区技能">
+       <header className="skp-header">
+-        <div className="skp-tabs" role="tablist">
+-          {(["skills", "mcp"] as DomainTab[]).map((d) => (
+-            <button
+-              key={d}
+-              role="tab"
+-              aria-selected={domain === d}
+-              className={domain === d ? "skp-tab skp-tab-active" : "skp-tab"}
+-              onClick={() => setDomain(d)}
+-            >
+-              {DOMAIN_LABEL[d]}
+-            </button>
+-          ))}
+-        </div>
+       </header>
+ 
+       <div className="skp-main">
+         <WorkspaceRail items={railItems} value={workspaceValue} onSelect={(path) => api.selectProject(path)} />
+         <div className="skp-content">
+-          {domain === "skills" ? <SkillsView api={api} workspace={workspace} /> : <McpView api={api} workspace={workspace} />}
++          <SkillsView api={api} workspace={workspace} />
+         </div>
+       </div>
+     </section>
+diff --git a/src/index.ts b/src/index.ts
+index 16d6bfe..c4b915f 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -3,16 +3,35 @@
+  *
+  * 职责：
+  *
+- *   - 暴露 `ctx.capabilityPanel` 服务（Cordis `ctx.provide`），内含：
+- *     - `skills`：项目级技能（`<项目根>/.agents/skills`）的磁盘 CRUD；
+- *     - `mcp`：项目级 MCP 配置（`<项目根>/.mcp.json`）的 CRUD + 实时挂载状态。
+- *   - 通过 `mcp/loader.ts` 把配置好的 MCP server 自动挂载进每个存活 agent。
++ *   - 暴露 `ctx.capabilityPanel` 服务（Cordis `ctx.provide`），内含
++ *     `skills`：项目级技能（`<项目根>/.agents/skills`）的磁盘 CRUD。
+  *   - 当存在 Web 端 `connection` 服务时，挂载插件自有的 RPC 通道
+- *     `/capability-panel`，让 GUI 客户端能调用两个域（见 `remote.ts`）。
++ *     `/capability-panel`，让 GUI 客户端调用该域（见 `remote.ts`）。
+  *
+  * 本插件**不会**重复注册 skills provider：文件系统 provider 已经拥有
+  * 项目 skill 目录，所以技能读取复用直接磁盘列举，而不是注册第二个 provider。
+  *
++ * ## 已移除：项目级 MCP
++ *
++ * 原先这里还会构造 MCP 管理器并在 `agent/created` 时把 `<项目根>/.mcp.json`
++ * 里的 server 挂载进每个 agent。stdio 条目会被 `dsh-mcp-client` 以
++ * `StdioClientTransport` 在宿主进程内**以 operator 身份执行任意命令**，而该
++ * 配置文件位于租户可写的项目目录中——与多租户模型根本冲突。
++ *
++ * 现在整条链路（endpoint、管理器、自动挂载器、客户端面板）全部移除。不再
++ * 监听 `agent/created` 是关键：只要那个监听还在，磁盘上既有的 `.mcp.json`
++ * 依然会被执行。
++ *
++ * ## 多租户守卫
++ *
++ * `/capability-panel` 路由运行在宿主进程内、以 operator 权限直接操作
++ * `node:fs`，**不经过**容器隔离会话，所以 `skills.*` 的 `cwd` 必须由服务端
++ * 自行校验归属。身份与「该账号拥有哪些宿主目录」都由 dsh-mu-sandbox 通过
++ * `connection.currentUser(request)` 一起下发；拿不到身份时一律拒绝。
++ *
++ * 本插件**不**配置 workspaceParents：同一个部署事实只有一个来源，否则两边
++ * 不一致时只会表现为"全部操作被拒绝"，难以定位。
++ *
+  * @module dsh-workspace-skill-mcp
+  */
+ 
+@@ -20,8 +39,6 @@ import type {} from "@deepseek-ai/cordis";
+ import type {} from "@deepseek-ai/dsh-skill";
+ 
+ import { createService } from "./skills/manager.js";
+-import { createMcpLoader } from "./mcp/loader.js";
+-import { createMcpManager } from "./mcp/manager.js";
+ import { mountRpcChannel } from "./remote.js";
+ 
+ /** Cordis 插件名（对应 cordis.patch.yml 里的插件 id）。 */
+@@ -34,8 +51,6 @@ export const inject = ["skills"];
+ export interface Config {
+   /** 为 false 时不挂载 Web RPC 通道（headless 场景）。缺省 true。 */
+   mountRpc?: boolean;
+-  /** 为 false 时不自动把 MCP server 挂载进 agent。缺省 true。 */
+-  mountMcp?: boolean;
+   /**
+    * 预置技能库目录：面板「安装技能 → 技能库」从该目录列出可选 skill。
+    * 未配置时回退环境变量 `DSH_SKILL_LIBRARY`。
+@@ -43,10 +58,9 @@ export interface Config {
+   skillLibrary?: string;
+ }
+ 
+-/** 暴露给宿主调用方的传输无关服务：skills + mcp 两个域。 */
++/** 暴露给宿主调用方的传输无关服务：只有 skills 一个域。 */
+ export interface CapabilityPanelService {
+   skills: ReturnType<typeof createService>;
+-  mcp: ReturnType<typeof createMcpManager>;
+ }
+ 
+ /** 宿主上下文增强：`ctx.capabilityPanel`。 */
+@@ -59,14 +73,25 @@ declare module "@deepseek-ai/cordis" {
+ /**
+  * 在 `ctx` 上注册宿主插件。
+  *
+- * loader 只建一次：自动挂载器（agent/created 监听）与管理器（状态查询 +
+- * 写后重挂）共用同一实例，保证两者的状态口径一致。
++ * `connection` **按请求**解析（`getConnection`）：它可能比本插件晚就位，
++ * 若在创建服务时捕获一次，之后就永远是 undefined，所有需要身份的操作会
++ * 持续失败直到重启。解析不到时守卫会拒绝，不会退化成放行。
+  */
+ export function apply(ctx: any, config: Config = {}) {
+-  const loader = createMcpLoader(ctx, { enabled: config.mountMcp !== false });
++  const getter = (key: string) => {
++    try {
++      return typeof ctx.get === "function" ? ctx.get(key) : undefined;
++    } catch {
++      return undefined;
++    }
++  };
++  // 按请求解析 connection，而不是在这里捕获一次：本插件可能比 connection
++  // 先加载，捕获到的 undefined 会一直留到重启。
+   const service: CapabilityPanelService = {
+-    skills: createService({ skillLibrary: config.skillLibrary }),
+-    mcp: createMcpManager(loader),
++    skills: createService({
++      skillLibrary: config.skillLibrary,
++      getConnection: () => getter("connection"),
++    }),
+   };
+   ctx.provide("capabilityPanel", () => service);
+   const disposers: Array<() => void> = [];
+@@ -86,8 +111,6 @@ export function apply(ctx: any, config: Config = {}) {
+ // ---------------------------------------------------------------------------
+ 
+ export { createService } from "./skills/manager.js";
+-export { createMcpLoader } from "./mcp/loader.js";
+-export { createMcpManager } from "./mcp/manager.js";
+ export { mountRpcChannel, handleEndpoint, CHANNEL } from "./remote.js";
+ export { findProjectRoot } from "./shared/project-root.js";
+ export { projectSkillsDir } from "./skills/roots.js";
+@@ -101,11 +124,11 @@ export type { LibrarySkill, SkillLibraryView } from "./skills/library.js";
+ export type { TransferFile, TransferResult } from "./skills/transfer.js";
+ export { isSkillName, validateSpec } from "./skills/validate.js";
+ export { invocationPolicy } from "./skills/types.js";
+-export { projectMcpFile } from "./mcp/paths.js";
+-export { readMcpFile, writeMcpFile, sanitizeServerName, toClientConfig, validateEntry } from "./mcp/config-file.js";
+ export type { SkillSummaryView, SkillSpec, SkillFormat, InvocationPolicy } from "./skills/types.js";
+-export type { McpServerEntry, McpServerView, McpListResult, McpStatusView, McpMountState } from "./mcp/types.js";
+-export type { McpManager } from "./mcp/manager.js";
++
++// 多租户守卫（供测试与宿主内其他插件复用）
++export { guardPath, resolveIdentity, isInside, denialMessage, WorkspaceDeniedError } from "./shared/workspace-guard.js";
++export type { GuardedIdentity, GuardDenial } from "./shared/workspace-guard.js";
+ 
+ /**
+  * Cordis 以 `module.default || module` 解析插件包。这里提供默认导出
+diff --git a/src/mcp/config-file.ts b/src/mcp/config-file.ts
+deleted file mode 100644
+index bd0c511..0000000
+--- a/src/mcp/config-file.ts
++++ /dev/null
+@@ -1,148 +0,0 @@
+-/**
+- * 读写 MCP 配置文件，并把磁盘条目映射成 `@deepseek-ai/dsh-mcp-client`
+- * 桥接层所需的配置。
+- *
+- * 写入是原子的（临时文件 + rename），父目录按需创建。读取对"文件缺失"
+- * 宽容（视为空配置），但对"JSON 格式非法"抛出带文件名的错误，
+- * 让面板能明确展示问题。
+- *
+- * @module dsh-workspace-skill-mcp/mcp/config-file
+- */
+-
+-import { atomicWriteText } from "../shared/atomic-write.js";
+-import { readJsonDocument } from "../shared/json-config.js";
+-
+-import { summarizeEntry, transportOf, validateEntry } from "./entry-util.js";
+-import type { McpServerEntry } from "./types.js";
+-
+-export { summarizeEntry, transportOf, validateEntry } from "./entry-util.js";
+-
+-/** 桥接层的 `serverName` 语法（见 dsh-mcp-client 的 SERVER_NAME_PATTERN）。 */
+-const SERVER_NAME_PATTERN = /^[A-Za-z0-9_-]{1,32}$/;
+-
+-/**
+- * 读取一个 MCP 配置文件。
+- *
+- * - 文件缺失 → 空 map（不报错）；
+- * - 文件为空 → 空 map；
+- * - JSON 非法 / 顶层不是对象 / mcpServers 不是对象 / 有条目不是对象
+- *   → 抛出带文件名的 Error，供面板显示。
+- *
+- * @returns key → 原始条目（不做任何规范化）
+- */
+-export async function readMcpFile(filePath: string): Promise<Record<string, McpServerEntry>> {
+-  const parsed = await readJsonDocument(filePath, "MCP config");
+-  if (parsed === undefined) return emptyMap();
+-  const servers = (parsed as { mcpServers?: unknown }).mcpServers;
+-  if (servers === undefined) return emptyMap();
+-  if (servers === null || typeof servers !== "object" || Array.isArray(servers)) {
+-    throw new Error(`invalid MCP config in ${filePath}: "mcpServers" must be an object`);
+-  }
+-  // 用 null-prototype map：键名（server key）来自用户输入，可能含 `__proto__`
+-  // 等；普通对象上 `map[key] = ...` 会触发原型 setter 或把条目丢进原型链，
+-  // 导致条目丢失甚至污染全局 Object.prototype。无原型 map 上一切键都是普通
+-  // 自有属性。
+-  const out: Record<string, McpServerEntry> = emptyMap();
+-  for (const [key, value] of Object.entries(servers)) {
+-    if (value === null || typeof value !== "object" || Array.isArray(value)) {
+-      throw new Error(`invalid MCP config in ${filePath}: entry "${key}" must be an object`);
+-    }
+-    out[key] = value as McpServerEntry;
+-  }
+-  return out;
+-}
+-
+-/** 构造一个无原型的空条目 map（键名可含 `__proto__` 等，见 readMcpFile 注释）。 */
+-function emptyMap(): Record<string, McpServerEntry> {
+-  return Object.create(null) as Record<string, McpServerEntry>;
+-}
+-
+-/**
+- * 原子写入一个 MCP 配置文件（自动创建父目录）。
+- * 用带时间戳与随机后缀的临时文件 + rename 覆盖，避免写一半留下损坏的 JSON，
+- * 也避免同一进程同一毫秒的两个写者撞上同一个临时文件名。
+- */
+-export async function writeMcpFile(filePath: string, servers: Record<string, McpServerEntry>): Promise<void> {
+-  await atomicWriteText(filePath, `${JSON.stringify({ mcpServers: servers }, null, 2)}\n`, "mcp");
+-}
+-
+-/**
+- * 把文件条目键映射到桥接层的 `serverName` 语法（`[A-Za-z0-9_-]{1,32}`）：
+- * 非法字符折叠成 `-`、首尾 `-` 去掉、超长截断；结果为空或仍不合法时
+- * 回退到 `"server"`。
+- */
+-export function sanitizeServerName(key: string): string {
+-  const cleaned = key.replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32);
+-  const name = cleaned.length > 0 ? cleaned : "server";
+-  if (!SERVER_NAME_PATTERN.test(name)) return "server";
+-  return name;
+-}
+-
+-/**
+- * 把字符串里的 `${VAR}` 引用替换成宿主进程环境变量值。
+- * 未定义的环境变量替换为空字符串（不抛错）。
+- */
+-function interpolateEnv(value: string, env: NodeJS.ProcessEnv = process.env): string {
+-  return value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_match, name: string) => env[name] ?? "");
+-}
+-
+-/** 本插件产出的桥接层配置子集（stdio 或 streamable-http 二选一）。 */
+-export type McpClientConfig =
+-  | {
+-      transport: "stdio";
+-      serverName: string;
+-      command: string;
+-      args: string[];
+-      env: Record<string, string>;
+-      cwd: string;
+-      toolCallTimeoutMs: number;
+-      failOnStartupError: false;
+-    }
+-  | {
+-      transport: "streamable-http";
+-      serverName: string;
+-      url: string;
+-      headers: Record<string, string>;
+-      toolCallTimeoutMs: number;
+-      failOnStartupError: false;
+-    };
+-
+-/**
+- * 把文件条目映射成桥接层配置。
+- *
+- * `${VAR}` 插值作用于 stdio 的 env 值、args 与 http 的 headers 值。
+- * `failOnStartupError` 恒为 false：某个 server 不可达绝不能拖垮 session 启动
+- * （桥接层会继续重连）。
+- *
+- * @param key 条目键名（决定 serverName）
+- * @param entry 磁盘上的原始条目
+- * @param fallbackCwd 条目未写 cwd 时 stdio 用的项目根
+- */
+-export function toClientConfig(key: string, entry: McpServerEntry, fallbackCwd?: string): McpClientConfig {
+-  const serverName = sanitizeServerName(key);
+-  const toolCallTimeoutMs = entry.timeoutMs ?? 60_000;
+-  if (transportOf(entry) === "http") {
+-    const headers: Record<string, string> = {};
+-    for (const [k, v] of Object.entries(entry.headers ?? {})) headers[k] = interpolateEnv(v);
+-    return {
+-      transport: "streamable-http",
+-      serverName,
+-      url: entry.url ?? "",
+-      headers,
+-      toolCallTimeoutMs,
+-      failOnStartupError: false,
+-    };
+-  }
+-  const env: Record<string, string> = {};
+-  for (const [k, v] of Object.entries(entry.env ?? {})) env[k] = interpolateEnv(v);
+-  return {
+-    transport: "stdio",
+-    serverName,
+-    command: entry.command ?? "",
+-    args: (entry.args ?? []).map((arg) => interpolateEnv(arg)),
+-    env,
+-    cwd: entry.cwd ?? fallbackCwd ?? "",
+-    toolCallTimeoutMs,
+-    failOnStartupError: false,
+-  };
+-}
+\ No newline at end of file
+diff --git a/src/mcp/entry-util.ts b/src/mcp/entry-util.ts
+deleted file mode 100644
+index dcc96b2..0000000
+--- a/src/mcp/entry-util.ts
++++ /dev/null
+@@ -1,68 +0,0 @@
+-/**
+- * MCP 条目的纯函数工具（无 Node 依赖，宿主与浏览器端通用）。
+- *
+- * 传输归类 / 摘要 / 校验这三组逻辑同时被宿主（写入前校验、列表投影，
+- * 见 config-file.ts）与浏览器端（「添加 MCP 服务器」弹窗的 JSON 预览校验）
+- * 使用，独立成模块避免两侧口径漂移。
+- *
+- * @module dsh-workspace-skill-mcp/mcp/entry-util
+- */
+-
+-import type { McpServerEntry } from "./types.js";
+-
+-/**
+- * 归类条目的传输方式：显式 `type` 优先；`url` 存在且无 command 视为 http。
+- * 扩展的 `"sse"` 也归类为 http（桥接层统一走 streamable-http）。
+- */
+-export function transportOf(entry: McpServerEntry): "stdio" | "http" {
+-  if (entry.type === "http" || entry.type === "sse") return "http";
+-  if (entry.type === "stdio") return "stdio";
+-  return typeof entry.url === "string" && entry.url.length > 0 && entry.command === undefined ? "http" : "stdio";
+-}
+-
+-/** 生成面板列表用的一行摘要：http 显示 URL，stdio 显示"命令 参数"。 */
+-export function summarizeEntry(entry: McpServerEntry): string {
+-  if (transportOf(entry) === "http") return entry.url ?? "(missing url)";
+-  const args = (entry.args ?? []).join(" ");
+-  return [entry.command ?? "(missing command)", args].filter((part) => part.length > 0).join(" ");
+-}
+-
+-/**
+- * 校验面板提交的条目，返回问题列表；空列表表示可挂载。
+- *
+- * 检查项：键名非空且 ≤ 64 字符；stdio 必须有 command、args 必须是字符串数组；
+- * http 必须有 url；env / headers 必须是"字符串值"的对象；timeoutMs 必须是正数。
+- */
+-export function validateEntry(key: string, entry: McpServerEntry): string[] {
+-  const errors: string[] = [];
+-  if (key.trim().length === 0) errors.push("name must not be empty");
+-  if (key.length > 64) errors.push("name must be at most 64 characters");
+-  const transport = transportOf(entry);
+-  if (transport === "stdio") {
+-    if (typeof entry.command !== "string" || entry.command.trim().length === 0) {
+-      errors.push('stdio server requires "command"');
+-    }
+-    if (entry.args !== undefined && !Array.isArray(entry.args)) errors.push('"args" must be an array of strings');
+-  } else {
+-    if (typeof entry.url !== "string" || entry.url.trim().length === 0) {
+-      errors.push('http server requires "url"');
+-    }
+-  }
+-  for (const [field, record] of [
+-    ["env", entry.env],
+-    ["headers", entry.headers],
+-  ] as const) {
+-    if (record === undefined) continue;
+-    if (record === null || typeof record !== "object" || Array.isArray(record)) {
+-      errors.push(`"${field}" must be an object of string values`);
+-      continue;
+-    }
+-    for (const [k, v] of Object.entries(record)) {
+-      if (typeof v !== "string") errors.push(`"${field}.${k}" must be a string`);
+-    }
+-  }
+-  if (entry.timeoutMs !== undefined && (!Number.isFinite(entry.timeoutMs) || entry.timeoutMs <= 0)) {
+-    errors.push('"timeoutMs" must be a positive number');
+-  }
+-  return errors;
+-}
+\ No newline at end of file
+diff --git a/src/mcp/loader.ts b/src/mcp/loader.ts
+deleted file mode 100644
+index 7f8695e..0000000
+--- a/src/mcp/loader.ts
++++ /dev/null
+@@ -1,203 +0,0 @@
+-/**
+- * 按 session 隔离的 MCP 自动挂载器。
+- *
+- * 在宿主根上下文上监听 `agent/created`，为每个新 agent 读取项目级
+- * `<projectRoot>/.mcp.json`，把每个启用的条目以
+- * `agent.ctx.plugin(dsh-mcp-client, config)` 的形式**挂在 agent 自己的
+- * Cordis 上下文上**（插件实例优先取宿主那份，见
+- * {@link createMcpClientResolver}），因此：
+- *
+- *   - 工具（`mcp__<serverName>__*`）只在该 session 内可见，agent 被释放时
+- *     自动消失；
+- *   - A 项目的 session 永远不会看到 B 项目的 server。
+- *
+- * 面板的写操作调用 {@link McpLoader.reload}，dispose 掉受影响 session 的
+- * 旧挂载并重新挂载。
+- *
+- * @module dsh-workspace-skill-mcp/mcp/loader
+- */
+-
+-import { errMessage } from "../shared/errors.js";
+-import { findProjectRoot } from "../shared/project-root.js";
+-import { readMcpFile, toClientConfig } from "./config-file.js";
+-import { projectMcpFile } from "./paths.js";
+-import type { McpServerEntry, McpStatusView } from "./types.js";
+-
+-/** 挂载器的构造依赖。 */
+-export interface McpLoaderDeps {
+-  /** 为 false 时不挂载任何 server（状态保持为空）。缺省 true。 */
+-  enabled?: boolean;
+-}
+-
+-/** 一条 server 在一个 session 内的挂载记录。 */
+-interface MountState {
+-  key: string;
+-  serverName: string;
+-  state: "mounted" | "failed" | "conflict";
+-  error?: string;
+-}
+-
+-/** 一个 session 的完整挂载簿记。 */
+-interface SessionRecord {
+-  agent: any;
+-  /** session 的工作目录（来自 session.header.cwd）。 */
+-  cwd?: string;
+-  /** 由 cwd 推导的项目根。 */
+-  projectRoot?: string;
+-  /** 当前这一代已挂载的 fiber（dispose 时逐个释放）。 */
+-  fibers: Array<{ dispose(): Promise<void> }>;
+-  /** 本代挂载结果（供状态视图读取）。 */
+-  mounts: MountState[];
+-  /** 重挂队列：串行化 reload，避免与 agent 初始化交错。 */
+-  queue: Promise<void>;
+-}
+-
+-/** 挂载器对外接口：读状态 + 触发重挂。 */
+-export interface McpLoader {
+-  /** 实时挂载视图；传 cwd 时只返回该项目根下的 session。 */
+-  status(cwd?: string): McpStatusView[];
+-  /** 重新读配置并重挂匹配的 session（省略 projectRoot 重挂全部）。 */
+-  reload(projectRoot?: string): Promise<void>;
+-}
+-
+-/**
+- * 解析要挂载的 MCP 桥接插件实例（懒加载 + 缓存一次）。
+- *
+- * **必须优先用宿主自己的那份** `@deepseek-ai/dsh-mcp-client`：宿主那份按
+- * agent 作用域预留 `serverName`，多会话才能各自拿到工具；插件自带副本
+- * 只在宿主没有 loader 时（headless 等）兜底。
+- */
+-function createMcpClientResolver(ctx: any): () => Promise<any> {
+-  let resolved: Promise<any> | undefined;
+-  return () => {
+-    resolved ??= (async () => {
+-      const loader = ctx.get?.("loader");
+-      if (typeof loader?.import === "function") {
+-        try {
+-          const mod = await loader.import("@deepseek-ai/dsh-mcp-client");
+-          if (mod !== null && mod !== undefined) {
+-            return typeof loader.unwrapExports === "function" ? loader.unwrapExports(mod) : mod;
+-          }
+-        } catch (error) {
+-          ctx.logger?.warn?.(`capability-panel: host mcp-client unavailable (${errMessage(error)}); falling back to the bundled copy`);
+-        }
+-      }
+-      return await import("@deepseek-ai/dsh-mcp-client");
+-    })();
+-    return resolved;
+-  };
+-}
+-
+-/** 创建挂载器：注册 agent 生命周期监听 + 存量 agent 补挂。 */
+-export function createMcpLoader(ctx: any, deps: McpLoaderDeps = {}): McpLoader {
+-  const sessions = new Map<string, SessionRecord>();
+-  const enabled = deps.enabled !== false;
+-
+-  const logger = ctx.logger ?? console;
+-  const mcpClient = createMcpClientResolver(ctx);
+-
+-  /** 为某个工作区解析项目配置里的启用 server 列表。 */
+-  async function resolveServers(cwd: string | undefined): Promise<Array<{ key: string; entry: McpServerEntry }>> {
+-    if (cwd === undefined) return [];
+-    const servers = await readMcpFile(projectMcpFile(cwd)).catch((error) => {
+-      logger.warn?.(`capability-panel: ${errMessage(error)}`);
+-      return {} as Record<string, McpServerEntry>;
+-    });
+-    return Object.entries(servers)
+-      .filter(([, entry]) => entry.disabled !== true)
+-      .map(([key, entry]) => ({ key, entry }));
+-  }
+-
+-  /**
+-   * 重挂一个 session：先 dispose 上一代 fiber，再逐个挂载本代。
+-   * `failOnStartupError: false` 保证不可达 server 依然能 resolve。
+-   */
+-  async function remount(record: SessionRecord): Promise<void> {
+-    const previous = record.fibers;
+-    record.fibers = [];
+-    record.mounts = [];
+-    await Promise.all(previous.map((fiber) => fiber.dispose().catch(() => undefined)));
+-    if (!enabled) return;
+-    const servers = await resolveServers(record.cwd);
+-    for (const { key, entry } of servers) {
+-      const config = toClientConfig(key, entry, record.projectRoot ?? record.cwd);
+-      const serverName = config.serverName;
+-      try {
+-        const fiber = record.agent.ctx.plugin(await mcpClient(), config);
+-        record.fibers.push({ dispose: () => fiber.dispose() });
+-        // await 激活：同步的配置/命名空间失败要归因到这一条。
+-        await fiber;
+-        record.mounts.push({ key, serverName, state: "mounted" });
+-      } catch (error) {
+-        const message = error instanceof Error ? error.message : String(error);
+-        const conflict = /already in use/.test(message);
+-        const note = "同一 serverName 全应用仅挂载一份：已由本应用的其他会话挂载，本会话不重复挂载";
+-        record.mounts.push({ key, serverName, state: conflict ? "conflict" : "failed", error: conflict ? note : message });
+-        logger.warn?.(`capability-panel: MCP server "${key}" not mounted for session ${record.agent.id}: ${message}`);
+-      }
+-    }
+-  }
+-
+-  /** 每个 session 串行化重挂：并发触发会落在队尾合并执行。 */
+-  function scheduleRemount(record: SessionRecord): Promise<void> {
+-    const run = record.queue.then(() => remount(record));
+-    record.queue = run.catch(() => undefined);
+-    return run;
+-  }
+-
+-  /** 登记一个新 agent 并触发首轮挂载（跳过无 ctx/id 的 stub）。 */
+-  function mountAgent(agent: any): void {
+-    if (agent?.ctx === undefined || agent?.id === undefined) return;
+-    if (sessions.has(agent.id)) return;
+-    const cwd = typeof agent.session?.header?.cwd === "string" ? agent.session.header.cwd : undefined;
+-    const record: SessionRecord = {
+-      agent,
+-      cwd,
+-      projectRoot: cwd !== undefined ? findProjectRoot(cwd) : undefined,
+-      fibers: [],
+-      mounts: [],
+-      queue: Promise.resolve(),
+-    };
+-    sessions.set(agent.id, record);
+-    scheduleRemount(record).catch((error) => {
+-      logger.warn?.(`capability-panel: MCP mount sweep failed for session ${agent.id}: ${String(error)}`);
+-    });
+-  }
+-
+-  if (enabled) {
+-    ctx.on("agent/created", ({ agent }: any) => mountAgent(agent));
+-    ctx.on("agent/disposed", ({ agent }: any) => {
+-      if (agent?.id !== undefined) sessions.delete(agent.id);
+-    });
+-    for (const agent of ctx.get("agents")?.list?.() ?? []) {
+-      mountAgent(agent);
+-    }
+-  }
+-
+-  return {
+-    /** 状态视图；传 cwd 时按项目根过滤。 */
+-    status(cwd?: string): McpStatusView[] {
+-      const projectRoot = cwd !== undefined ? findProjectRoot(cwd) : undefined;
+-      const views: McpStatusView[] = [];
+-      for (const [sessionId, record] of sessions) {
+-        if (projectRoot !== undefined && record.projectRoot !== projectRoot) continue;
+-        views.push({
+-          sessionId,
+-          ...(record.projectRoot !== undefined ? { projectRoot: record.projectRoot } : {}),
+-          servers: record.mounts.map((mount) => ({ ...mount })),
+-        });
+-      }
+-      return views;
+-    },
+-
+-    /** 定向重挂：传 projectRoot 只重挂该项目根的 session，否则全部。 */
+-    async reload(projectRoot?: string): Promise<void> {
+-      const tasks: Promise<void>[] = [];
+-      for (const record of sessions.values()) {
+-        if (projectRoot !== undefined && record.projectRoot !== projectRoot) continue;
+-        tasks.push(scheduleRemount(record));
+-      }
+-      await Promise.allSettled(tasks);
+-    },
+-  };
+-}
+diff --git a/src/mcp/manager.ts b/src/mcp/manager.ts
+deleted file mode 100644
+index ccfc704..0000000
+--- a/src/mcp/manager.ts
++++ /dev/null
+@@ -1,146 +0,0 @@
+-/**
+- * MCP 管理服务（挂载为 `ctx.capabilityPanel.mcp`）：对项目级 MCP 配置
+- * 文件 `<项目根>/.mcp.json` 的 CRUD，叠加 loader 报告的实时挂载状态。
+- *
+- * 每次成功写入都会触发一次针对该项目的 loader reload，让改动无需重启即可
+- * 在存活 session 中生效。
+- *
+- * @module dsh-workspace-skill-mcp/mcp/manager
+- */
+-
+-import { findProjectRoot } from "../shared/project-root.js";
+-import { withFileLock } from "../shared/file-lock.js";
+-import { errMessage } from "../shared/errors.js";
+-import { readMcpFile, sanitizeServerName, summarizeEntry, transportOf, validateEntry, writeMcpFile } from "./config-file.js";
+-import { projectMcpFile } from "./paths.js";
+-import type { McpListResult, McpServerEntry, McpServerView, McpStatusView } from "./types.js";
+-import type { McpLoader } from "./loader.js";
+-
+-/** 一次写操作的最小入参。 */
+-export interface McpWriteInput {
+-  /** 项目作用域必填：工作区目录。 */
+-  cwd?: string;
+-  key: string;
+-}
+-
+-/** upsert 的入参：在 McpWriteInput 之上多一个完整条目。 */
+-export interface McpUpsertInput extends McpWriteInput {
+-  entry: McpServerEntry;
+-}
+-
+-/** 写操作的结果：成功或带错误信息列表。 */
+-export type McpOpResult = { ok: true } | { ok: false; errors: string[] };
+-
+-/** 解析项目配置文件；缺少 cwd 时给出明确错误。 */
+-function fileFor(cwd: string | undefined): { file: string; root: string } {
+-  if (cwd === undefined) throw new Error("project scope requires a workspace path");
+-  const root = findProjectRoot(cwd);
+-  return { file: projectMcpFile(cwd, root), root };
+-}
+-
+-/** 创建管理服务；loader 由 index.ts 注入（自动挂载与状态共用同一实例）。 */
+-export function createMcpManager(loader: McpLoader) {
+-  /** 一次写操作的公共骨架：文件锁内读 → 改 → 写回。 */
+-  async function withLockedFile<T extends McpOpResult>(
+-    input: McpWriteInput,
+-    mutate: (servers: Record<string, McpServerEntry>, readFile: string) => Promise<T>,
+-  ): Promise<T> {
+-    const { file } = fileFor(input.cwd);
+-    try {
+-      return await withFileLock(file, async () => {
+-        const servers = await readMcpFile(file);
+-        const result = await mutate(servers, file);
+-        if (!result.ok) return result;
+-        await writeMcpFile(file, servers);
+-        return result;
+-      });
+-    } catch (error) {
+-      return { ok: false, errors: [errMessage(error)] } as T;
+-    }
+-  }
+-
+-  /** 执行写入后重挂该项目的 session。 */
+-  async function reloadFor(cwd: string | undefined): Promise<void> {
+-    if (cwd !== undefined) await loader.reload(findProjectRoot(cwd));
+-  }
+-
+-  /** 列出项目配置文件里的全部 server，按 key 排序。 */
+-  async function list(cwd?: string): Promise<McpListResult> {
+-    if (cwd === undefined) return { servers: [], errors: [] };
+-    const { file } = fileFor(cwd);
+-    const errors: string[] = [];
+-    const servers = await readMcpFile(file).catch((error) => {
+-      errors.push(errMessage(error));
+-      return {} as Record<string, McpServerEntry>;
+-    });
+-    const rows: McpServerView[] = Object.entries(servers).map(([key, entry]) => ({
+-      key,
+-      serverName: sanitizeServerName(key),
+-      transport: transportOf(entry),
+-      enabled: entry.disabled !== true,
+-      summary: summarizeEntry(entry),
+-      entry,
+-      filePath: file,
+-    }));
+-    rows.sort((a, b) => a.key.localeCompare(b.key));
+-    return { servers: rows, errors };
+-  }
+-
+-  /** 新增或整体覆盖一条 server（校验失败不落盘），成功后重挂。 */
+-  async function upsert(input: McpUpsertInput): Promise<McpOpResult> {
+-    const errors = validateEntry(input.key, input.entry);
+-    if (errors.length > 0) return { ok: false, errors };
+-    const result = await withLockedFile(input, async (servers) => {
+-      servers[input.key] = input.entry;
+-      return { ok: true };
+-    });
+-    if (!result.ok) return result;
+-    await reloadFor(input.cwd);
+-    return { ok: true };
+-  }
+-
+-  /** 删除一条 server（不存在时返回错误信息），成功后重挂。 */
+-  async function remove(input: McpWriteInput): Promise<McpOpResult> {
+-    const result = await withLockedFile(input, async (servers, readFile) => {
+-      // 用 Object.hasOwn 判存在：普通属性查找会把 `__proto__` 等原型链上
+-      // 的对象误判为"已存在"。
+-      if (!Object.hasOwn(servers, input.key)) {
+-        return { ok: false, errors: [`no MCP server named "${input.key}" in ${readFile}`] };
+-      }
+-      delete servers[input.key];
+-      return { ok: true };
+-    });
+-    if (!result.ok) return result;
+-    await reloadFor(input.cwd);
+-    return { ok: true };
+-  }
+-
+-  /** 切换启用/禁用（保留条目，只动 disabled 键），成功后重挂。 */
+-  async function setEnabled(input: McpWriteInput & { enabled: boolean }): Promise<McpOpResult> {
+-    const result = await withLockedFile(input, async (servers, readFile) => {
+-      const entry = Object.hasOwn(servers, input.key) ? servers[input.key] : undefined;
+-      if (entry === undefined) {
+-        return { ok: false, errors: [`no MCP server named "${input.key}" in ${readFile}`] };
+-      }
+-      if (input.enabled) {
+-        delete entry.disabled;
+-      } else {
+-        entry.disabled = true;
+-      }
+-      return { ok: true };
+-    });
+-    if (!result.ok) return result;
+-    await reloadFor(input.cwd);
+-    return { ok: true };
+-  }
+-
+-  /** 实时挂载状态：直接透传 loader 的视图。 */
+-  function status(cwd?: string): McpStatusView[] {
+-    return loader.status(cwd);
+-  }
+-
+-  return { list, upsert, remove, setEnabled, status };
+-}
+-
+-/** 管理服务的完整类型（构造函数的返回值）。 */
+-export type McpManager = ReturnType<typeof createMcpManager>;
+diff --git a/src/mcp/paths.ts b/src/mcp/paths.ts
+deleted file mode 100644
+index 857f013..0000000
+--- a/src/mcp/paths.ts
++++ /dev/null
+@@ -1,24 +0,0 @@
+-/**
+- * 解析 MCP 配置文件的位置。
+- *
+- * 只管理项目级配置：`<项目根>/.mcp.json`（与 Claude Code 的约定兼容）。
+- * 项目根的探测复用 shared/project-root.ts。
+- *
+- * @module dsh-workspace-skill-mcp/mcp/paths
+- */
+-
+-import { join } from "node:path";
+-
+-import { findProjectRoot } from "../shared/project-root.js";
+-
+-/**
+- * 项目作用域的 MCP 配置文件路径。
+- *
+- * @param cwd 工作区目录，用于向上探测项目根
+- * @param projectRootOverride 预先算好的项目根（可选，避免重复探测）
+- * @returns `<项目根>/.mcp.json` 的绝对路径
+- */
+-export function projectMcpFile(cwd: string, projectRootOverride?: string): string {
+-  const root = projectRootOverride ?? findProjectRoot(cwd);
+-  return join(root, ".mcp.json");
+-}
+diff --git a/src/mcp/types.ts b/src/mcp/types.ts
+deleted file mode 100644
+index 044bfa6..0000000
+--- a/src/mcp/types.ts
++++ /dev/null
+@@ -1,85 +0,0 @@
+-/**
+- * MCP 管理域的共享类型。
+- *
+- * 磁盘形状刻意与 Claude Code 的 `.mcp.json` 兼容：
+- *
+- * ```jsonc
+- * {
+- *   "mcpServers": {
+- *     "github": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"], "env": { "TOKEN": "${GITHUB_TOKEN}" } },
+- *     "web":    { "type": "http", "url": "http://localhost:3000/mcp", "headers": { "Authorization": "Bearer ..." } }
+- *   }
+- * }
+- * ```
+- *
+- * 扩展字段：`"disabled"`（保留条目但不挂载）、`"timeoutMs"`（单次工具调用
+- * 超时）、`"cwd"`（stdio 子进程工作目录）。
+- *
+- * @module dsh-workspace-skill-mcp/mcp/types
+- */
+-
+-/**
+- * 磁盘上 `mcpServers` 的一条条目。`type` 对 stdio 条目可以省略
+- * （Claude Code 惯例）；`"http"` 与 `"sse"` 都会映射到桥接层的
+- * `streamable-http` 传输。
+- */
+-export interface McpServerEntry {
+-  /** 传输方式：stdio / http / sse（缺省按 command 或 url 推断）。 */
+-  type?: "stdio" | "http" | "sse";
+-  /** stdio 传输时启动的命令。 */
+-  command?: string;
+-  /** 命令参数。 */
+-  args?: string[];
+-  /** 子进程环境变量（值支持 `${VAR}` 插值）。 */
+-  env?: Record<string, string>;
+-  /** stdio 子进程工作目录（缺省用项目根）。 */
+-  cwd?: string;
+-  /** http / sse 传输的端点 URL。 */
+-  url?: string;
+-  /** http 请求头（值支持 `${VAR}` 插值）。 */
+-  headers?: Record<string, string>;
+-  /** 单次工具调用超时（毫秒），映射到桥接层 toolCallTimeoutMs。 */
+-  timeoutMs?: number;
+-  /** 为 true 时保留条目但不挂载。 */
+-  disabled?: boolean;
+-}
+-
+-/** 面板视角下的一条 server 配置。 */
+-export interface McpServerView {
+-  /** 文件里写的条目键名。 */
+-  key: string;
+-  /** 桥接层挂载用的规范化命名空间（工具形如 `mcp__<serverName>__*`）。 */
+-  serverName: string;
+-  /** 归类后的传输方式（stdio / http）。 */
+-  transport: "stdio" | "http";
+-  /** 是否启用（disabled 键缺省为启用）。 */
+-  enabled: boolean;
+-  /** 一行人类可读摘要（命令行或 URL）。 */
+-  summary: string;
+-  /** 原始条目，回填到编辑表单里。 */
+-  entry: McpServerEntry;
+-  /** 声明这条条目的文件绝对路径。 */
+-  filePath: string;
+-}
+-
+-/** 列表结果；单个文件解析失败不致命，收集到 errors 里。 */
+-export interface McpListResult {
+-  servers: McpServerView[];
+-  errors: string[];
+-}
+-
+-/** 一条 server 在一个 session 内的实时挂载状态。 */
+-export type McpMountState = "mounted" | "failed" | "conflict";
+-
+-/** 某个 session 的 MCP 实时挂载状态视图。 */
+-export interface McpStatusView {
+-  sessionId: string;
+-  /** 该 session 的项目根（无工作区时缺省）。 */
+-  projectRoot?: string;
+-  servers: Array<{
+-    key: string;
+-    serverName: string;
+-    state: McpMountState;
+-    error?: string;
+-  }>;
+-}
+diff --git a/src/remote.ts b/src/remote.ts
+index 7b52a9c..b562eea 100644
+--- a/src/remote.ts
++++ b/src/remote.ts
+@@ -4,10 +4,28 @@
+  *   - 宿主端：在 `webServer` 上挂 `/capability-panel` 前缀路由；
+  *   - 客户端：`ctx.get("connection").rpc.call("/capability-panel", endpoint, payload, signal)`。
+  *
+- * handler 签名是 `(endpoint, payload, signal) -> value`。endpoint 按域前缀
+- * 命名：`skills.*` / `mcp.*`，二者都只作用于当前工作区的项目级配置。
++ * handler 签名是 `(endpoint, payload, request) -> value`。endpoint 按域前缀
++ * 命名，当前只有 `skills.*` 一个域（MCP 域已整体移除，见下方说明）。
+  * 所有返回值统一包一层 {@link RpcResult} 信封。
+  *
++ * ## 为什么 MCP 域被移除
++ *
++ * 项目级 MCP 配置（`<项目根>/.mcp.json`）的 stdio 条目会被 `dsh-mcp-client`
++ * 以 `StdioClientTransport` **在宿主进程里以 operator 身份执行任意命令**，
++ * 而 `.mcp.json` 本身位于租户可写的项目目录内。这条链路与多租户模型天然
++ * 冲突：任何能让租户写入该文件的路径，都等于让租户拿到宿主 root。
++ *
++ * 因此整件事从入口到执行全部移除：没有 `mcp.*` endpoint，不再构造 MCP
++ * 管理器，也**不再监听 `agent/created` 去挂载**——后者是关键，只要 loader
++ * 还在跑，磁盘上既有的 `.mcp.json` 依然会被读取并执行。
++ *
++ * ## 身份
++ *
++ * `/capability-panel` 是插件自有的 `webServer` 前缀路由，**不经过**
++ * `connection/request` waterfall（那条只挂在 `dsh-client-connection` 自己的
++ * `/api` 路由上）。所以这里把**原始 request** 传给各域服务，由它们在真正
++ * 触盘之前用 `connection.currentUser(request)` 解析身份并校验工作区归属。
++ *
+  * @module dsh-workspace-skill-mcp/remote
+  */
+ 
+@@ -36,37 +54,34 @@ function failure(errors: readonly string[]): RpcResult {
+   return { ok: true, value: { ok: false, errors: [...errors] } };
+ }
+ 
+-/** 被路由的服务形状（各域的方法签名）。 */
++/** 被路由的服务形状（当前只有 skills 域）。 */
+ export interface PanelRpcService {
+   skills: {
+-    list(cwd?: string): Promise<unknown>;
+-    read(input: unknown): Promise<unknown>;
+-    create(input: unknown): Promise<unknown>;
+-    update(input: unknown): Promise<unknown>;
+-    remove(input: unknown): Promise<unknown>;
+-    setEnabled(input: unknown): Promise<unknown>;
+-    setInvocation(input: unknown): Promise<unknown>;
++    list(cwd?: string, request?: unknown): Promise<unknown>;
++    read(input: unknown, request?: unknown): Promise<unknown>;
++    create(input: unknown, request?: unknown): Promise<unknown>;
++    update(input: unknown, request?: unknown): Promise<unknown>;
++    remove(input: unknown, request?: unknown): Promise<unknown>;
++    setEnabled(input: unknown, request?: unknown): Promise<unknown>;
++    setInvocation(input: unknown, request?: unknown): Promise<unknown>;
+     sources(): Promise<unknown>;
+-    install(input: unknown): Promise<unknown>;
+-    export(input: unknown): Promise<unknown>;
+-  };
+-  mcp: {
+-    list(cwd?: string): Promise<unknown>;
+-    upsert(input: unknown): Promise<unknown>;
+-    remove(input: unknown): Promise<unknown>;
+-    setEnabled(input: unknown): Promise<unknown>;
+-    status(cwd?: string): unknown;
++    install(input: unknown, request?: unknown): Promise<unknown>;
++    export(input: unknown, request?: unknown): Promise<unknown>;
+   };
+ }
+ 
+ /**
+  * 把 `(endpoint, payload)` 路由到服务并规范化结果。
+- * 从 payload 里解析可选的 `cwd`（限定项目作用域）。
++ *
++ * `request` 会原样透传给域服务，用于解析调用者身份。域服务在入口处做工作区
++ * 归属校验——**校验不在这里**，因为路由表是个 switch，新增 endpoint 容易漏，
++ * 而每个 endpoint 最终都要经过域方法。
+  */
+ export async function handleEndpoint(
+   service: PanelRpcService,
+   endpoint: string,
+   payload: unknown,
++  request?: unknown,
+   _signal?: AbortSignal,
+ ): Promise<RpcResult> {
+   const p = (payload ?? {}) as Record<string, unknown>;
+@@ -74,35 +89,33 @@ export async function handleEndpoint(
+   try {
+     switch (endpoint) {
+       case "skills.list":
+-        return { ok: true, value: await service.skills.list(cwd) };
++        return { ok: true, value: await service.skills.list(cwd, request) };
+       case "skills.read":
+-        return { ok: true, value: await service.skills.read(p) };
++        return { ok: true, value: await service.skills.read(p, request) };
+       case "skills.create":
+-        return { ok: true, value: await service.skills.create(p) };
++        return { ok: true, value: await service.skills.create(p, request) };
+       case "skills.update":
+-        return { ok: true, value: await service.skills.update(p) };
++        return { ok: true, value: await service.skills.update(p, request) };
+       case "skills.remove":
+-        return { ok: true, value: await service.skills.remove(p) };
++        return { ok: true, value: await service.skills.remove(p, request) };
+       case "skills.setEnabled":
+-        return { ok: true, value: await service.skills.setEnabled(p) };
++        return { ok: true, value: await service.skills.setEnabled(p, request) };
+       case "skills.setInvocation":
+-        return { ok: true, value: await service.skills.setInvocation(p) };
++        return { ok: true, value: await service.skills.setInvocation(p, request) };
+       case "skills.sources":
+         return { ok: true, value: await service.skills.sources() };
+       case "skills.install":
+-        return { ok: true, value: await service.skills.install(p) };
++        return { ok: true, value: await service.skills.install(p, request) };
+       case "skills.export":
+-        return { ok: true, value: await service.skills.export(p) };
++        return { ok: true, value: await service.skills.export(p, request) };
++      // `mcp.*` 已移除。显式列出这些 case 而不只依赖 default，是为了让
++      // "曾经存在过的 endpoint 现在明确不存在"这件事在代码里可读。
+       case "mcp.list":
+-        return { ok: true, value: await service.mcp.list(cwd) };
+       case "mcp.upsert":
+-        return { ok: true, value: await service.mcp.upsert(p) };
+       case "mcp.remove":
+-        return { ok: true, value: await service.mcp.remove(p) };
+       case "mcp.setEnabled":
+-        return { ok: true, value: await service.mcp.setEnabled(p) };
+       case "mcp.status":
+-        return { ok: true, value: service.mcp.status(cwd) };
++        return failure([`endpoint "${endpoint}" was removed: project MCP configuration is not managed by this plugin`]);
+       default:
+         return failure([`unknown endpoint "${endpoint}"`]);
+     }
+@@ -125,9 +138,13 @@ export async function handleEndpoint(
+  * 线上信封与 `dsh-client-connection` 客户端一致：请求
+  * `{ type: "client-request", rpcId, method, payload }`，响应
+  * `{ type: "server-response", rpcId, result }`。
++ *
++ * 注意 `requestRejection` 只回答"是否已登录"，**不提供身份**：它返回的 peer
++ * 是全进程共享的同一个 `browserPeer`。租户隔离由各域服务在入口处完成。
+  */
+ export function mountRpcChannel(ctx: any, service: PanelRpcService) {
+-  const handler = (endpoint: string, payload: unknown) => handleEndpoint(service, endpoint, payload);
++  const handler = (endpoint: string, payload: unknown, request: unknown) =>
++    handleEndpoint(service, endpoint, payload, request);
+ 
+   if (typeof ctx.inject !== "function") {
+     ctx.logger?.warn?.("capability-panel: `ctx.inject` unavailable; host RPC channel not mounted");
+@@ -176,7 +193,10 @@ function endpointFromPath(pathname: string): string | undefined {
+  * `{ type: "client-request", rpcId, method, payload }`，最后以
+  * `{ type: "server-response", rpcId, result }` 回写。
+  */
+-function createChannelRoute(connection: any, handler: (endpoint: string, payload: unknown) => Promise<RpcResult>) {
++function createChannelRoute(
++  connection: any,
++  handler: (endpoint: string, payload: unknown, request: unknown) => Promise<RpcResult>,
++) {
+   const respond = (res: any, body: unknown) => {
+     const payload = JSON.stringify(body);
+     res.writeHead(200, { "content-type": "application/json", "content-length": Buffer.byteLength(payload) });
+@@ -250,7 +270,8 @@ function createChannelRoute(connection: any, handler: (endpoint: string, payload
+     }
+ 
+     try {
+-      respond(res, { type: "server-response", rpcId: body.rpcId, result: await handler(endpoint, body.payload) });
++      // `req` 透传给域服务：它是解析调用者身份的唯一凭据来源。
++      respond(res, { type: "server-response", rpcId: body.rpcId, result: await handler(endpoint, body.payload, req) });
+     } catch (error) {
+       res.writeHead(500);
+       res.end(`handler failure: ${String(error)}`);
+diff --git a/src/shared/project-root.ts b/src/shared/project-root.ts
+index 576c4d8..1366c81 100644
+--- a/src/shared/project-root.ts
++++ b/src/shared/project-root.ts
+@@ -1,45 +1,119 @@
+ /**
+- * 项目根目录探测——skills 与 mcp 两个域共享的基础工具。
++ * 项目根目录探测——skills 域的基础工具。
+  *
+- * 能力配置统一落在项目根的 `.agents` 目录：skill 在
+- * `.agents/skills`，MCP 在 `.mcp.json`。向上查找"项目根"是定位这两个
+- * 路径的前提，因此把这段逻辑收拢在这里。
++ * 能力配置统一落在项目根的 `.agents` 目录：skill 在 `.agents/skills`。
++ * 向上查找"项目根"是定位这个路径的前提，因此把这段逻辑收拢在这里。
++ *
++ * ## 多租户下的两条硬约束
++ *
++ * 本函数决定"技能写到哪个目录"，而这个目录是在**宿主进程里以 operator
++ * 权限**直接读写的（不经过隔离会话），所以它的返回值必须受调用者的工作区
++ * 约束。历史实现有两处可越界：
++ *
++ *   1. **软链冒充项目标记**。原先用 `existsSync` 判断 `.agents` / `.git` /
++ *      `dsh.json` 是否存在，而 `existsSync` 会跟随软链。租户只要在自己项目里
++ *      `ln -s /别人的/.agents .agents`，就会被判定为"项目根"，随后
++ *      `projectSkillsDir()` 拼出的 `.agents/skills` 实际指向别人的目录。
++ *      Linux 上普通用户即可创建软链，因此这不是理论风险。
++ *      → 现在改用 `lstatSync`：**软链不算项目标记**。
++ *
++ *   2. **上溯越过租户树**。原先一路走到文件系统根，若共享祖先（例如
++ *      `workspaceParent` 本身）恰好带项目标记，技能根就落到所有租户共享的
++ *      位置，写进去的技能会对所有人生效。
++ *      → 现在接受 `stopAt`：最多上溯到调用者自己的根目录。
+  *
+  * @module dsh-workspace-skill-mcp/shared/project-root
+  */
+ 
+-import { existsSync } from "node:fs";
++import { lstatSync } from "node:fs";
+ import { homedir } from "node:os";
+-import { join, resolve } from "node:path";
++import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+ 
+ /** 判定一个目录属于"项目根"的标记（命中其一即算）。 */
+ const PROJECT_MARKERS = [".git", ".agents", "dsh.json"] as const;
+ 
++/**
++ * 判断 `child` 是否位于 `parent` 之内（含相等）。
++ *
++ * 用 `path.relative` 而不是字符串前缀：前缀比较会把 `/a/bc` 误判为
++ * `/a/b` 的子路径。判断越界时只看**真正的 `..` 段**——`startsWith("..")`
++ * 会把合法目录 `..foo` 误判为越界。
++ *
++ * 纯字面比较，不做 realpath：调用方传入的两个路径都应当是已经规范化过的
++ * 绝对路径。这里刻意不跟随软链，因为软链本身就是本模块要防的东西。
++ */
++export function isWithin(child: string, parent: string): boolean {
++  const target = resolve(child);
++  const base = resolve(parent);
++  if (target === base) return true;
++  const rel = relative(base, target);
++  if (rel === "") return true;
++  // 只有独立的 `..` 段表示越界；`..foo` 是普通目录名。
++  return !isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep);
++}
++
+ /**
+  * 从 `cwd` 向上逐级查找项目根。
+  *
+- * 向上走到第一个含项目标记的祖先目录即停。两道护栏：
+- *   - **用户主目录永远不被当作祖先级项目根**——主目录下常带
+- *     `.agents` / `dsh.json` 等工具目录，若放行，主目录下任意无标记的
+- *     子目录都会被误判成项目；
++ * 向上走到第一个含项目标记的祖先目录即停。护栏：
++ *
++ *   - **软链不算标记**（见 {@link hasProjectMarker}）；
++ *   - **用户主目录永远不被当作祖先级项目根**——主目录下常带 `.agents` /
++ *     `dsh.json` 等工具目录，若放行，主目录下任意无标记的子目录都会被误判；
++ *   - **`stopAt` 是上溯的硬边界**：它只负责"阻止继续上溯"，一旦走到它还没
++ *     命中标记，就回退到**原始 cwd**（不是 `stopAt`）。多租户部署必须传这个
++ *     参数，否则共享祖先上的标记会把技能根带出租户树；
+  *   - 找不到任何标记时回退到**原始 cwd**，而不是向上走到文件系统根。
+  *
++ * 为什么回退到 `cwd` 而不是 `stopAt`：`stopAt` 通常是租户根
++ * （`<parent>/<工号>`），把无标记项目的技能都放到那里会让**所有无标记项目
++ * 共享同一份技能**，而且面板在"当前项目"下看不到刚创建的内容——宿主发现
++ * 技能的路径是 `<cwd>/.agents/skills`。
++ *
+  * @param cwd 起始目录（工作区路径），须为绝对路径
++ * @param options.stopAt 上溯不得越过的目录；传了它，返回值保证在其之内
+  * @returns 项目根绝对路径
+  */
+-export function findProjectRoot(cwd: string): string {
++export function findProjectRoot(cwd: string, options: { stopAt?: string } = {}): string {
+   const start = resolve(cwd);
+   const home = resolve(homedir());
++  const stopAt = typeof options.stopAt === "string" && options.stopAt.length > 0 ? resolve(options.stopAt) : undefined;
++
++  // cwd 必须在边界内，否则任何"向上找"都只会离它更远。直接拒绝比回退到
++  // cwd 更安全：走到这一步说明调用方的工作区校验已经出问题了。
++  if (stopAt !== undefined && !isWithin(start, stopAt)) {
++    throw new Error(`project root is outside the allowed workspace: ${start}`);
++  }
++
+   let current = start;
+   while (true) {
+     if (hasProjectMarker(current) && !(current === home && current !== start)) return current;
+-    const parent = resolve(current, "..");
++    // 到达边界仍未命中：回退到原始 cwd，而不是边界本身。
++    if (stopAt !== undefined && current === stopAt) return start;
++    const parent = dirname(current);
+     if (parent === current) return start;
++    // 防御：dirname 不会跳出 stopAt，但显式断言让不变量可读。
++    if (stopAt !== undefined && !isWithin(parent, stopAt)) return start;
+     current = parent;
+   }
+ }
+ 
+-/** 判断一个目录下是否存在任一项目标记。 */
++/**
++ * 判断一个目录下是否存在任一项目标记。
++ *
++ * 用 `lstatSync` 而非 `existsSync`：**软链不算标记**。否则租户在自己项目里
++ * 放一个指向他人 `.agents` 的软链，就能把技能根引到别人的目录去。
++ * 任何 stat 错误（不存在、无权限）都视为"没有标记"。
++ */
+ function hasProjectMarker(dir: string): boolean {
+-  return PROJECT_MARKERS.some((marker) => existsSync(join(dir, marker)));
++  for (const marker of PROJECT_MARKERS) {
++    try {
++      const stat = lstatSync(join(dir, marker));
++      if (stat.isSymbolicLink()) continue;
++    } catch {
++      continue;
++    }
++    return true;
++  }
++  return false;
+ }
+diff --git a/src/shared/workspace-guard.ts b/src/shared/workspace-guard.ts
+new file mode 100644
+index 0000000..136149c
+--- /dev/null
++++ b/src/shared/workspace-guard.ts
+@@ -0,0 +1,323 @@
++/**
++ * 工作区归属校验（多租户 fence）。
++ *
++ * ## 为什么必须在服务端做
++ *
++ * 面板所有 `cwd` 都来自客户端 `currentWorkspaceCwd()`，而它的数据源
++ * `workspace.list` 是**服务端按身份过滤过**的，所以界面上只看得到自己的
++ * 工作区。但那是**渲染层**的约束：`skills.*` 的 `cwd` 是一个普通的 RPC 字段，
++ * 用 fetch 手工构造请求就能填任意路径。前端过滤得再好也不构成安全边界。
++ *
++ * ## 为什么容器隔离兜不住这一条
++ *
++ * 本插件的 RPC 通道挂在宿主 `webServer` 的前缀路由上，处理函数运行在 **dsh
++ * 宿主进程内、以 operator 身份**，直接走 `node:fs`，**不经过**隔离会话。因此
++ * OpenSandbox/bwrap 那套「每租户一个 uid、POSIX 拒绝跨用户目录」的保护在这里
++ * 完全不生效——root 身份能写任何目录。
++ *
++ * ## 身份从哪来
++ *
++ * `dsh-client-connection` 只在它自己的 `/api` 前缀路由里触发
++ * `connection/request` waterfall，本插件的 `/capability-panel` **不在其中**；
++ * 而 `requestRejection` 只回答「是否已登录」，返回的 peer 还是全进程共享的
++ * 同一个 `browserPeer`，拿不到「是谁」。
++ *
++ * 所以身份由 dsh-mu-sandbox 通过 `connection.currentUser(request)` 提供，背后
++ * 就是它 `/api` 墙上用的同一个 identity service——认证逻辑只有一份。
++ * 该属性不存在时一律**拒绝**（fail closed），绝不退化成"无校验放行"。
++ *
++ * 可操作的宿主目录（roots）也**随身份一起下发**，而不是由本插件按
++ * `workspaceParents` 重新推导。同一个部署事实只应有一个来源：让本插件自己
++ * 再存一份父目录配置，就回到了"两层配置必须手工对齐"的老问题，而它不一致时
++ * 只会表现为"所有操作都被拒绝"，极难定位。
++ *
++ * @module dsh-workspace-skill-mcp/shared/workspace-guard
++ */
++
++import { lstat, realpath } from "node:fs/promises";
++import { isAbsolute, basename, dirname, join, relative, resolve, sep } from "node:path";
++
++/** 拒绝原因；调用方据此决定返回 401/403/503 还是业务错误。 */
++export type GuardDenial =
++  | { kind: "no-identity-service" }
++  | { kind: "unauthenticated" }
++  | { kind: "identity-unavailable"; message: string }
++  | { kind: "no-workspace" }
++  | { kind: "bad-path"; path: string }
++  | { kind: "unsafe-entry" }
++  | { kind: "out-of-workspace"; path: string; roots: string[] };
++
++/** 通过校验后返回被规范化的绝对路径。 */
++export type GuardResult = { ok: true; path: string } | { ok: false; denial: GuardDenial };
++
++/**
++ * 校验通过时附带的身份信息。
++ *
++ * `roots` 是调用者可以操作的宿主目录，由身份提供方（dsh-mu-sandbox）随
++ * `currentUser` 一起下发，通常就是每个 workspace parent 下的
++ * `<parent>/<username>`。本插件**不**自行推导这个布局。
++ */
++export interface GuardedIdentity {
++  username: string;
++  isAdmin: boolean;
++  roots: string[];
++}
++
++/** 身份解析失败（区别于"未登录"）。 */
++export class IdentityServiceUnavailable extends Error {
++  constructor(message: string) {
++    super(message);
++    this.name = "IdentityServiceUnavailable";
++  }
++}
++
++/** 该路径是否为 `parent` 本身或其后代（两者都已 resolve）。 */
++export function isInside(child: string, parent: string): boolean {
++  if (typeof child !== "string" || typeof parent !== "string") return false;
++  const target = resolve(child);
++  const base = resolve(parent);
++  if (target === base) return true;
++  const rel = relative(base, target);
++  if (rel === "") return true;
++  // 只有独立的 `..` 段表示越界；`..foo` 是普通目录名，不是上溯。
++  return !isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep);
++}
++
++/**
++ * 把路径规范化到真实位置；**不存在的路径直接判失败**。
++ *
++ * 不存在就拒绝是刻意的：允许"尚不存在的路径"通过，等于给
++ * `mkdir`/`writeFile` 留了一个可以把文件创建在任意位置的入口，
++ * 而且让符号链接校验失去意义（链接目标存在与否会改变判定）。
++ */
++async function canonical(path: string): Promise<string | undefined> {
++  if (typeof path !== "string" || path.trim().length === 0) return undefined;
++  if (!isAbsolute(path)) return undefined;
++  try {
++    return await realpath(resolve(path));
++  } catch {
++    return undefined;
++  }
++}
++
++/**
++ * 规范化**可能尚不存在**的路径：对最长的现存前缀做 realpath，再拼回
++ * 剩余的字面组件。
++ *
++ * 为什么需要它：身份提供方下发的 roots 是 `<parent>/<用户名>`，而用户目录
++ * 在首次登录前并不存在，`realpath` 会直接失败。若因此退化成"字面比较"，
++ * 一个经过符号链接的部署（`/alias/ws -> /real/ws`）就会出现：
++ *
++ *   下发 root  = /alias/ws/alice      （词法）
++ *   cwd 真实路径 = /real/ws/alice/proj （realpath 之后）
++ *   isInside → false → **整个部署全部拒绝**
++ *
++ * 对现存前缀做 realpath 之后两者口径一致；对尚不存在的尾部保持字面拼接，
++ * 因为那部分还不可能是指向别处的链接。
++ */
++export async function canonicalizeLenient(path: string): Promise<string | undefined> {
++  if (typeof path !== "string" || path.trim().length === 0) return undefined;
++  if (!isAbsolute(path)) return undefined;
++  const absolute = resolve(path);
++  const missing: string[] = [];
++  let current = absolute;
++  for (;;) {
++    let info;
++    try {
++      // 用 lstat 而不是“realpath 失败就当不存在”：broken symlink 也必须
++      // 显式拒绝，否则它会被误当成尚未创建的普通目录。
++      info = await lstat(current);
++    } catch (error) {
++      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
++      const parent = dirname(current);
++      if (parent === current) return undefined;
++      missing.push(basename(current));
++      current = parent;
++      continue;
++    }
++
++    try {
++      const real = await realpath(current);
++      if (missing.length > 0 && !info.isSymbolicLink() && !info.isDirectory()) return undefined;
++      return missing.length === 0 ? real : join(real, ...missing.reverse());
++    } catch {
++      // 存在但 realpath 失败（例如 broken symlink）不能按“缺失尾部”继续上溯。
++      return undefined;
++    }
++  }
++}
++
++/**
++ * 解析调用者的身份。
++ *
++ * 依次尝试两条来源：
++ *
++ *   1. `connection.currentUser(request)` —— 由 dsh-mu-sandbox 发布，权威且
++ *      与 `/api` 墙同源；
++ *   2. `connection.currentUserOf()` —— 仅当请求**恰好**运行在
++ *      `connection/request` 的 ALS frame 里时有效（`/api` 路由）。
++ *
++ * 两条都拿不到时返回 `{ kind: 'unauthenticated' }`；属性完全不存在时返回
++ * `{ kind: 'no-identity-service' }`——这两种都必须导致拒绝，区别只在日志与
++ * HTTP 语义（前者 401，后者 503 更利于运维定位"插件没装/版本不匹配"）。
++ */
++export async function resolveIdentity(
++  connection: any,
++  request: any,
++): Promise<
++  | { ok: true; user: { username: string; isAdmin?: boolean }; roots: string[] }
++  | { ok: false; denial: GuardDenial }
++> {
++  if (connection === undefined || connection === null) {
++    return { ok: false, denial: { kind: "no-identity-service" } };
++  }
++  const hasCurrentUser = typeof connection.currentUser === "function";
++  const hasCurrentUserOf = typeof connection.currentUserOf === "function";
++  if (!hasCurrentUser && !hasCurrentUserOf) {
++    return { ok: false, denial: { kind: "no-identity-service" } };
++  }
++
++  let resolved: any;
++  try {
++    if (hasCurrentUser) {
++      resolved = await connection.currentUser(request);
++    } else {
++      resolved = connection.currentUserOf();
++    }
++  } catch (error) {
++    // 身份库故障必须可与"未登录"区分：让调用方回答 503 而不是把用户踢去重新登录。
++    return {
++      ok: false,
++      denial: {
++        kind: "identity-unavailable",
++        message: error instanceof Error ? error.message : String(error),
++      },
++    };
++  }
++
++  const user = resolved?.user ?? resolved;
++  if (user === undefined || user === null || typeof user.username !== "string" || user.username.trim().length === 0) {
++    return { ok: false, denial: { kind: "unauthenticated" } };
++  }
++  // roots 必须由身份提供方给出。缺失就是"没有可操作的工作区"，而不是
++  // "不限制"——多租户部署里一个没有根目录的账号什么也不该能写。
++  const roots = Array.isArray(resolved?.workspaceRoots)
++    ? resolved.workspaceRoots.filter((entry: unknown): entry is string => typeof entry === "string" && entry.length > 0)
++    : [];
++  return { ok: true, user: { username: user.username.trim(), isAdmin: user.isAdmin === true }, roots };
++}
++
++/**
++ * 校验一个调用方提供的路径落在身份自己的根目录内。
++ *
++ * 判定顺序（任一步失败即拒绝）：
++ *
++ *   1. 身份已解析（由 {@link resolveIdentity} 保证）；
++ *   2. 路径非空、绝对、且**已存在于磁盘**；
++ *   3. 真实路径（realpath 之后）落在某个根目录内。
++ *
++ * 第 3 步用 realpath 而不是字符串前缀比较，是为了挡住 symlink 逃逸：租户
++ * 可以在自己的目录里放一个指向别人目录的软链，`resolve()` 看不出来，只有
++ * 真实路径能。
++ */
++export async function guardPath(
++  path: unknown,
++  identity: GuardedIdentity,
++  options: { allowMissing?: boolean } = {},
++): Promise<GuardResult> {
++  if (typeof path !== "string" || path.trim().length === 0) {
++    return { ok: false, denial: { kind: "bad-path", path: String(path) } };
++  }
++  const real = options.allowMissing === true
++    ? await canonicalizeLenient(path)
++    : await canonical(path);
++  if (real === undefined) {
++    return { ok: false, denial: { kind: "bad-path", path } };
++  }
++  // roots 可能尚未存在（首登用户的目录），也可能位于符号链接之后
++  // （`/alias/ws -> /real/ws`）。两侧都用"最长现存前缀"规范化，口径才一致；
++  // 否则 realpath 过的 cwd 永远无法与词法 root 匹配，整个部署全部拒绝。
++  for (const root of identity.roots) {
++    const normalizedRoot = (await canonicalizeLenient(root)) ?? root;
++    if (isInside(real, normalizedRoot)) return { ok: true, path: real };
++  }
++  return { ok: false, denial: { kind: "out-of-workspace", path: real, roots: [...identity.roots] } };
++}
++
++/**
++ * 校验一个**已经派生出来**的路径（技能根、技能条目、导出目标）仍落在
++ * 调用者的某个根之内。
++ *
++ * 与 {@link guardPath} 的区别：这里要求目标**必须存在**，并且用它的
++ * `realpath` 判定。这正是修复"根通过校验但内容在别处"的关键——
++ * `.agents/skills` 或 `<name>.md` 本身可以是软链，字面路径在树内、
++ * 真实目标在树外。
++ */
++export async function guardExistingPath(path: string, identity: GuardedIdentity): Promise<GuardResult> {
++  return guardPath(path, identity);
++}
++
++/**
++ * 校验一个技能条目的真实目标落在技能根之内。
++ *
++ * 条目可以是 `<name>.md`（flat）或 `<name>/`（directory），两者都可能是
++ * 指向别处的软链。`read`/`export` 若直接跟随，就会把链接目标的内容交出去。
++ *
++ * @param entryPath 条目的字面路径
++ * @param skillsRootReal **已经 realpath 过**的技能根
++ */
++export async function guardSkillEntry(
++  entryPath: string,
++  skillsRootReal: string,
++): Promise<{ ok: true; path: string } | { ok: false; denial: GuardDenial }> {
++  const real = await canonical(entryPath);
++  if (real === undefined) return { ok: false, denial: { kind: "bad-path", path: entryPath } };
++  if (!isInside(real, skillsRootReal)) {
++    return { ok: false, denial: { kind: "out-of-workspace", path: real, roots: [skillsRootReal] } };
++  }
++  return { ok: true, path: real };
++}
++
++/**
++ * 把拒绝原因渲染成面板可展示的错误文案。
++ *
++ * 刻意不把 root 列表以外的东西暴露给调用方：`out-of-workspace` 只回传
++ * 一个泛化说法，避免把其他租户的目录名当作探测反馈。
++ */
++export function denialMessage(denial: GuardDenial): string {
++  switch (denial.kind) {
++    case "no-identity-service":
++      return "工作区校验不可用：宿主未提供身份服务（dsh-mu-sandbox 版本过低或未启用），已拒绝对工作区的访问";
++    case "unauthenticated":
++      return "未登录或会话已失效，已拒绝对工作区的访问";
++    case "identity-unavailable":
++      return "身份服务暂时不可用，已拒绝对工作区的访问：" + denial.message;
++    case "no-workspace":
++      return "当前会话没有可操作的工作区";
++    case "bad-path":
++      return "工作区路径无效或不存在：" + denial.path;
++    case "unsafe-entry":
++      return "技能目录包含不允许的符号链接或异常条目，已拒绝";
++    case "out-of-workspace":
++      return "该路径不在当前用户的工作区内，已拒绝";
++    default:
++      return "工作区校验失败";
++  }
++}
++
++/** 校验函数抛出的拒绝异常，携带结构化的拒绝原因。 */
++export class WorkspaceDeniedError extends Error {
++  readonly denial: GuardDenial;
++  constructor(denial: GuardDenial) {
++    super(denialMessage(denial));
++    this.name = "WorkspaceDeniedError";
++    this.denial = denial;
++  }
++}
++
++/** 校验 + 拒绝时抛错的便捷封装，供必须拿到路径的调用点使用。 */
++export async function requireOwnedPath(path: unknown, identity: GuardedIdentity): Promise<string> {
++  const result = await guardPath(path, identity);
++  if (result.ok) return result.path;
++  throw new WorkspaceDeniedError(result.denial);
++}
+diff --git a/src/skills/crud.ts b/src/skills/crud.ts
+index 9acdb6b..9bffc79 100644
+--- a/src/skills/crud.ts
++++ b/src/skills/crud.ts
+@@ -10,7 +10,7 @@ import { readdir, stat } from "node:fs/promises";
+ import type { Dirent } from "node:fs";
+ import { join } from "node:path";
+ 
+-import { deleteSkill, detectFormat, listResources, readSkill, writeSkill } from "./disk.js";
++import { deleteSkill, detectFormat, listResources, prepareSkillTarget, readSkill, writeSkill } from "./disk.js";
+ import { isSkillName, validateSpec } from "./validate.js";
+ import type { SkillFormat, SkillSpec } from "./types.js";
+ 
+@@ -61,18 +61,16 @@ export async function createSkill(options: CreateOptions): Promise<CreateResult>
+   const validation = validateSpec(options.spec);
+   if (!validation.ok) return { ok: false, errors: validation.errors };
+ 
+-  const existing = await detectFormat(options.root, options.spec.name);
+-  if (existing !== undefined && existing !== options.format) {
+-    return {
+-      ok: false,
+-      errors: [`skill "${options.spec.name}" already exists in a different format (${existing})`],
+-    };
+-  }
+-  if (existing !== undefined && options.overwrite !== true) {
+-    return { ok: false, errors: [`skill "${options.spec.name}" already exists`], existed: true };
+-  }
++  const prepared = await prepareSkillTarget(
++    options.root,
++    options.spec.name,
++    options.format,
++    options.overwrite,
++    { rejectFormatChange: true },
++  );
++  if (!prepared.ok) return { ok: false, errors: prepared.errors, existed: prepared.existed };
+   const path = await writeSkill(options.root, options.spec.name, options.format, options.spec, options.body);
+-  return { ok: true, path, existed: existing !== undefined };
++  return { ok: true, path, existed: prepared.existed };
+ }
+ 
+ /** 更新 skill 的入参。 */
+@@ -103,10 +101,14 @@ export async function updateSkill(options: UpdateOptions): Promise<CreateResult>
+ }
+ 
+ /** 删除 skill；目标不存在或名称非法时返回错误信息而不是抛异常。 */
+-export async function removeSkill(root: string, name: string): Promise<{ ok: boolean; errors?: string[] }> {
++export async function removeSkill(
++  root: string,
++  name: string,
++  format?: SkillFormat,
++): Promise<{ ok: boolean; errors?: string[] }> {
+   const rejected = nameGuard(name, "remove");
+   if (rejected !== undefined) return rejected;
+-  const format = await detectFormat(root, name);
++  format ??= await detectFormat(root, name);
+   if (format === undefined) return { ok: false, errors: [`skill "${name}" not found`] };
+   await deleteSkill(root, name, format);
+   return { ok: true };
+@@ -116,6 +118,8 @@ export async function removeSkill(root: string, name: string): Promise<{ ok: boo
+ export interface SetEnabledOptions {
+   root: string;
+   name: string;
++  /** 调用方已校验的布局；省略时重新探测。 */
++  format?: SkillFormat;
+   /**
+    * true = 完全启用；false = 完全禁用。
+    *
+@@ -131,6 +135,8 @@ export interface SetEnabledOptions {
+ export interface SetInvocationOptions {
+   root: string;
+   name: string;
++  /** 调用方已校验的布局；省略时重新探测。 */
++  format?: SkillFormat;
+   /**
+    * 期望的调用策略：模型（agent 自动触发）与用户（输入框 `/name` 口令）
+    * 两个方向分别开关。启用的一方对应的 frontmatter 键被清除，禁用的一方
+@@ -151,7 +157,7 @@ export interface SetInvocationOptions {
+ export async function setSkillInvocation(options: SetInvocationOptions): Promise<{ ok: boolean; errors?: string[] }> {
+   const rejected = nameGuard(options.name, "setInvocation");
+   if (rejected !== undefined) return rejected;
+-  const format = await detectFormat(options.root, options.name);
++  const format = options.format ?? await detectFormat(options.root, options.name);
+   if (format === undefined) return { ok: false, errors: [`skill "${options.name}" not found`] };
+   const parsed = await readSkill(options.root, options.name, format);
+   if (parsed === undefined) return { ok: false, errors: [`skill "${options.name}" could not be parsed`] };
+@@ -171,6 +177,7 @@ export async function setSkillEnabled(options: SetEnabledOptions): Promise<{ ok:
+   return setSkillInvocation({
+     root: options.root,
+     name: options.name,
++    format: options.format,
+     modelInvocable: options.enabled === true,
+     userInvocable: options.enabled === true,
+   });
+@@ -191,10 +198,14 @@ export interface ReadResult {
+  * 读取 skill 详情：探测布局 → 解析文件 → （directory 布局）列出资源。
+  * 目标缺失或解析失败时返回带错误信息的 ok: false。
+  */
+-export async function readSkillDetail(root: string, name: string): Promise<ReadResult> {
++export async function readSkillDetail(
++  root: string,
++  name: string,
++  format?: SkillFormat,
++): Promise<ReadResult> {
+   const rejected = nameGuard<ReadResult>(name, "read");
+   if (rejected !== undefined) return rejected;
+-  const format = await detectFormat(root, name);
++  format ??= await detectFormat(root, name);
+   if (format === undefined) return { ok: false, errors: [`skill "${name}" not found`] };
+   const parsed = await readSkill(root, name, format);
+   if (parsed === undefined) return { ok: false, errors: [`skill "${name}" could not be parsed`] };
+diff --git a/src/skills/disk.ts b/src/skills/disk.ts
+index c8672ac..36743e5 100644
+--- a/src/skills/disk.ts
++++ b/src/skills/disk.ts
+@@ -13,7 +13,7 @@
+  * @module dsh-workspace-skill-mcp/skills/disk
+  */
+ 
+-import { readFile, readdir, rm, stat } from "node:fs/promises";
++import { lstat, readFile, readdir, rm, stat } from "node:fs/promises";
+ import { dirname, join } from "node:path";
+ import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
+ 
+@@ -209,6 +209,107 @@ export async function detectFormat(root: string, name: string): Promise<SkillFor
+   return undefined;
+ }
+ 
++/** 对同名 flat/directory 两个候选条目的 lstat 检查结果。 */
++export interface SkillEntryInspection {
++  flatPath: string;
++  dirPath: string;
++  skillPath: string;
++  /** 任一候选路径存在（包括 broken symlink）。 */
++  exists: boolean;
++  /** flat、目录本体或 SKILL.md 任一是符号链接。 */
++  hasSymlink: boolean;
++  /** 存在无法安全覆盖的异常类型，例如 flat 路径是目录、SKILL.md 是目录。 */
++  unsupported: boolean;
++  /** 与 detectFormat 相同的选择口径，但只使用 lstat，不跟随链接。 */
++  format?: SkillFormat;
++}
++
++/**
++ * 检查一个技能名的全部候选路径。
++ *
++ * 不能只检查当前选中的布局：`<name>.md` 是普通目录时，flat 探测会失败并
++ * 转而选择 `<name>/SKILL.md`；若只看 flat 就提前放行，目录外链即可绕过。
++ */
++export async function inspectSkillEntry(root: string, name: string): Promise<SkillEntryInspection> {
++  const flatPath = skillFilePath(root, name, "flat");
++  const dirPath = resourceDirectory(root, name);
++  const skillPath = skillFilePath(root, name, "directory");
++  const flat = await lstatIfExists(flatPath);
++  const dir = await lstatIfExists(dirPath);
++  const skill = dir?.isDirectory() ? await lstatIfExists(skillPath) : undefined;
++
++  return {
++    flatPath,
++    dirPath,
++    skillPath,
++    exists: flat !== undefined || dir !== undefined,
++    hasSymlink: flat?.isSymbolicLink() === true
++      || dir?.isSymbolicLink() === true
++      || skill?.isSymbolicLink() === true,
++    unsupported: (flat !== undefined && !flat.isFile())
++      || (dir !== undefined && !dir.isDirectory())
++      || (skill !== undefined && !skill.isFile()),
++    format: flat?.isFile()
++      ? "flat"
++      : dir?.isDirectory() && skill?.isFile()
++        ? "directory"
++        : undefined,
++  };
++}
++
++export type PrepareTargetResult =
++  | { ok: true; existed: boolean }
++  | { ok: false; errors: string[]; existed: boolean };
++
++/**
++ * create/install 共用的写前检查。
++ *
++ * `detectFormat` 只识别有效技能，会把“无 SKILL.md 的目录”和 broken symlink
++ * 当成不存在；直接写入就可能跟随这些链接。这里把**任何**同名条目都视为
++ * 占用，并拒绝所有 symlink。overwrite 时先删除经 lstat 确认的真实文件/目录，
++ * 从而也清掉旧目录里可能存在的资源软链。
++ */
++export async function prepareSkillTarget(
++  root: string,
++  name: string,
++  format: SkillFormat,
++  overwrite: boolean | undefined,
++  options: { rejectFormatChange?: boolean } = {},
++): Promise<PrepareTargetResult> {
++  const entry = await inspectSkillEntry(root, name);
++  if (entry.hasSymlink) {
++    return { ok: false, errors: [`skill "${name}" contains a symbolic link; remove it manually before writing`], existed: entry.exists };
++  }
++  if (entry.unsupported) {
++    return { ok: false, errors: [`skill "${name}" has an unsupported existing entry type`], existed: entry.exists };
++  }
++  if (entry.format !== undefined && entry.format !== format && options.rejectFormatChange === true) {
++    return {
++      ok: false,
++      errors: [`skill "${name}" already exists in a different format (${entry.format})`],
++      existed: true,
++    };
++  }
++  if (entry.exists && overwrite !== true) {
++    return { ok: false, errors: [`skill "${name}" already exists`], existed: true };
++  }
++  if (entry.exists) {
++    await rm(entry.flatPath, { recursive: true, force: true });
++    await rm(entry.dirPath, { recursive: true, force: true });
++  }
++  return { ok: true, existed: entry.exists };
++}
++
++/** lstat：不存在返回 undefined，其他错误继续抛出（fail closed）。 */
++async function lstatIfExists(path: string) {
++  try {
++    return await lstat(path);
++  } catch (error) {
++    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
++    throw error;
++  }
++}
++
+ /**
+  * 列出 directory 布局 skill 下的兄弟资源文件（排除 SKILL.md 本身）。
+  * 目录缺失或不可读时返回空数组。
+diff --git a/src/skills/manager.ts b/src/skills/manager.ts
+index c445c0d..841600c 100644
+--- a/src/skills/manager.ts
++++ b/src/skills/manager.ts
+@@ -9,11 +9,24 @@
+  * `skill` 工具 / `/name` 注入三条链路都原生读这两个键（文件 watcher 使改动
+  * 下一步即生效），本插件不维护任何平行的禁用状态。
+  *
++ * ## 多租户：每个入口都先过工作区归属校验
++ *
++ * 本服务运行在宿主进程内、以 operator 权限直接操作 `node:fs`，**不经过**
++ * 隔离会话，所以容器的每用户 uid 隔离在这里不起作用。`cwd` 是调用方提供的
++ * 普通 RPC 字段，前端下拉框的过滤只是渲染层约束，不能当作安全边界。
++ *
++ * 因此每个方法都先调用 {@link resolveIdentity} + {@link guardPath}：身份来自
++ * dsh-mu-sandbox 发布的 `connection.currentUser`，路径必须落在该身份自己的
++ * `<workspaceParent>/<用户名>` 内。拿不到身份即拒绝（fail closed）。
++ *
++ * 校验放在**这一层**而不是 `remote.ts` 的路由表里：所有入口和将来新增的
++ * endpoint 都必然经过这些方法，路由表的 switch 则容易漏。
++ *
+  * @module dsh-workspace-skill-mcp/skills/manager
+  */
+ 
+ import { projectSkillsDir } from "./roots.js";
+-import { readSkill, resourceDirectory, skillFilePath } from "./disk.js";
++import { inspectSkillEntry, readSkill, resourceDirectory, skillFilePath } from "./disk.js";
+ import {
+   createSkill,
+   listSkillEntries,
+@@ -30,26 +43,188 @@ import { listSkillLibrary, resolveLibraryDir, resolveLibraryEntry } from "./libr
+ import type { SkillLibraryView } from "./library.js";
+ import { invocationPolicy } from "./types.js";
+ import type { InvocationPolicy, SkillFormat, SkillSource, SkillSummaryView } from "./types.js";
++import {
++  canonicalizeLenient,
++  denialMessage,
++  guardPath,
++  guardSkillEntry,
++  resolveIdentity,
++  WorkspaceDeniedError,
++} from "../shared/workspace-guard.js";
++import type { GuardDenial, GuardedIdentity } from "../shared/workspace-guard.js";
++import { isWithin } from "../shared/project-root.js";
++import { isSkillName } from "./validate.js";
+ 
+ /** 项目级 skill 的来源标记。 */
+-const SOURCE: SkillSource = "project-agents";
++const SOURCE: SourceMarker = "project-agents";
++type SourceMarker = SkillSource;
++
++/** 校验失败时统一返回的业务错误文案。 */
++function denied(denial: GuardDenial): string {
++  return denialMessage(denial);
++}
+ 
+-/** 需要工作区才能解析项目根；缺失时给出明确错误。 */
+-function rootFor(cwd: string | undefined): string {
+-  if (cwd === undefined) throw new Error("project scope requires a workspace path");
+-  return projectSkillsDir(cwd);
++/** 授权结果：调用者、校验过的 cwd、以及**派生并再次校验过**的技能根。 */
++interface Authorized {
++  identity: GuardedIdentity;
++  /** realpath 之后的 cwd。 */
++  cwd: string;
++  /** 已确认落在调用者树内的技能根（`<项目根>/.agents/skills`）。 */
++  skillsRoot: string;
++  /** 技能根的 realpath；条目级校验以它为准。 */
++  skillsRootReal: string;
++}
++
++/**
++ * 每个域方法共享的校验前置。
++ *
++ * 分三步，缺一不可：
++ *
++ *   1. 解析身份（拿不到即拒绝）；
++ *   2. 校验 `cwd` 归属（realpath 之后必须落在调用者自己的树内）；
++ *   3. **校验由 cwd 派生出的技能根**——这是关键。`cwd` 合法不代表
++ *      `projectSkillsDir(cwd)` 合法：项目根是向上找到的，可以经由软链或
++ *      共享祖先的标记跑到租户树之外。校验对象必须是最终要操作的那个路径，
++ *      而不是它的输入。
++ *
++ * 第 3 步做两件事：先用 `stopAt` 把上溯限制在调用者自己的根内（软链不算
++ * 项目标记，见 `project-root.ts`），再对结果做一次归属校验兜底。
++ */
++async function authorize(
++  connection: unknown,
++  request: unknown,
++  cwd: unknown,
++): Promise<{ ok: true } & Authorized | { ok: false; error: string }> {
++  const identityResult = await resolveIdentity(connection, request);
++  if (!identityResult.ok) return { ok: false, error: denied(identityResult.denial) };
++
++  if (typeof cwd !== "string" || cwd.trim().length === 0) {
++    return { ok: false, error: denied({ kind: "no-workspace" }) };
++  }
++
++  // roots 由身份提供方给出（dsh-mu-sandbox 从 workspaceParents 计算），
++  // 本服务不保留第二份布局。空列表表示"该账号没有可操作的工作区"。
++  //
++  // 这里**再规范化一次**：提供方可能下发词法路径（旧版本、或 parent 位于
++  // 符号链接之后），而 cwd 是 realpath 过的。两侧口径不一致会让整个部署
++  // 全部拒绝。提供方也做同样的事，这里是纵深防御。
++  const normalizedRoots: string[] = [];
++  for (const root of identityResult.roots) {
++    normalizedRoots.push((await canonicalizeLenient(root)) ?? root);
++  }
++  const identity: GuardedIdentity = {
++    username: identityResult.user.username,
++    isAdmin: identityResult.user.isAdmin === true,
++    roots: normalizedRoots,
++  };
++  if (identity.roots.length === 0) {
++    return { ok: false, error: denied({ kind: "out-of-workspace", path: String(cwd), roots: [] }) };
++  }
++
++  const guarded = await guardPath(cwd, identity);
++  if (!guarded.ok) return { ok: false, error: denied(guarded.denial) };
++
++  // 用**校验过的** cwd 去找项目根，并把它限制在这个 cwd 所属的树内。
++  // roots 已规范化，因此这里与 realpath 过的 cwd 同口径。
++  const stopAt = identity.roots.find((root) => isWithin(guarded.path, root));
++  if (stopAt === undefined) {
++    // guardPath 已保证它在某个 root 内；走到这里说明两者口径不一致，拒绝。
++    return { ok: false, error: denied({ kind: "out-of-workspace", path: guarded.path, roots: [...identity.roots] }) };
++  }
++  let skillsRoot: string;
++  try {
++    skillsRoot = projectSkillsDir(guarded.path, { stopAt });
++  } catch (error) {
++    return { ok: false, error: denied({ kind: "bad-path", path: guarded.path }) };
++  }
++  // 兜底：派生根必须仍在该树内。软链不算项目标记后这里通常恒成立，
++  // 但任何新的派生逻辑都不能绕过它。
++  if (!isWithin(skillsRoot, stopAt)) {
++    return { ok: false, error: denied({ kind: "out-of-workspace", path: skillsRoot, roots: [...identity.roots] }) };
++  }
++  // 字面通过还不够：`.agents/skills` 本身可以是软链，字面在树内、真实目标
++  // 在树外。存在时必须再校验 realpath。
++  // stopAt 已规范化，直接比较即可。
++  const realRoot = await canonicalizeLenient(skillsRoot);
++  if (realRoot === undefined) {
++    return { ok: false, error: denied({ kind: "bad-path", path: skillsRoot }) };
++  }
++  if (!isWithin(realRoot, stopAt)) {
++    return { ok: false, error: denied({ kind: "out-of-workspace", path: realRoot, roots: [...identity.roots] }) };
++  }
++  return { ok: true, identity, cwd: guarded.path, skillsRoot, skillsRootReal: realRoot };
++}
++
++/**
++ * 逐个校验技能条目的真实目标。
++ *
++ * 条目本身（`<name>.md` / `<name>/`）可以是软链，`read` 和 `export` 若直接
++ * 跟随就会把链接目标的内容交出去。这里在触盘之前把整批名字过滤掉，
++ * 被拒的条目**不会**出现在列表里，也读不到。
++ */
++async function filterOwnedEntries(
++  rootReal: string,
++  entries: Array<{ name: string; format: SkillFormat }>,
++): Promise<Array<{ name: string; format: SkillFormat }>> {
++  const kept: Array<{ name: string; format: SkillFormat }> = [];
++  for (const entry of entries) {
++    const inspection = await inspectSkillEntry(rootReal, entry.name);
++    if (inspection.hasSymlink) continue;
++    const literal = skillFilePath(rootReal, entry.name, entry.format);
++    const guarded = await guardSkillEntry(literal, rootReal);
++    if (guarded.ok) kept.push(entry);
++  }
++  return kept;
++}
++
++/**
++ * 校验单个技能条目（flat 的 `<name>.md` 或 directory 的 `<name>/`）。
++ *
++ * 两种布局都试：名字非法或两种布局都不存在时由后续逻辑给出"未找到"，
++ * 这里只负责拒绝"存在但真实目标在根外"的条目。
++ */
++type EntryGuard =
++  | { ok: true; format?: SkillFormat }
++  | { ok: false; error: string };
++
++async function guardEntryOf(rootReal: string, name: unknown): Promise<EntryGuard> {
++  if (!isSkillName(name)) return { ok: true };
++  const entry = await inspectSkillEntry(rootReal, name);
++  if (entry.hasSymlink) {
++    return { ok: false, error: denied({ kind: "unsafe-entry" }) };
++  }
++  if (entry.format !== undefined) {
++    const literal = entry.format === "flat" ? entry.flatPath : entry.skillPath;
++    const guarded = await guardSkillEntry(literal, rootReal);
++    if (!guarded.ok) return { ok: false, error: denied(guarded.denial) };
++  }
++  return { ok: true, format: entry.format };
+ }
+ 
+ /** 构建 `ctx.capabilityPanel.skills` 服务。 */
+-export function createService(config: { skillLibrary?: string } = {}) {
++export function createService(
++  config: { skillLibrary?: string; connection?: unknown; getConnection?: () => unknown } = {},
++) {
+   /** 供「从技能库安装」使用的预置目录；未配置时为 undefined。 */
+   const libraryDir = resolveLibraryDir(config.skillLibrary);
++  /**
++   * 宿主 connection 服务（提供 currentUser 身份交接）。
++   *
++   * **按请求解析**，不在创建时固定：本插件可能比 connection 先加载，
++   * 那时 `ctx.get('connection')` 还是 undefined，若把它捕获下来，之后
++   * 服务就位也不会更新，所有需要身份的操作会永久失败直到重启。
++   * 传了 `getConnection` 时每次都重新读取，否则退回静态引用（测试用）。
++   */
++  const resolveConnection = (): unknown =>
++    typeof config.getConnection === "function" ? config.getConnection() : config.connection;
+ 
+   /** 项目级 skill 的只读磁盘视图（按名称排序）。 */
+-  async function list(cwd?: string): Promise<SkillSummaryView[]> {
+-    if (cwd === undefined) return [];
+-    const root = rootFor(cwd);
+-    const entries = await listSkillEntries(root);
++  async function list(cwd?: string, request?: unknown) {
++    const auth = await authorize(resolveConnection(), request, cwd);
++    if (!auth.ok) return { ok: false as const, errors: [auth.error] };
++    const root = auth.skillsRootReal;
++    // 条目本身可能是软链；只保留真实目标仍在根内的那些。
++    const entries = await filterOwnedEntries(root, await listSkillEntries(root));
+     const loaded = await Promise.all(
+       entries.map(async ({ name, format }) => {
+         const parsed = await readSkill(root, name, format);
+@@ -71,9 +246,14 @@ export function createService(config: { skillLibrary?: string } = {}) {
+   return {
+     list,
+     /** 创建 skill；目标根固定 `<项目根>/.agents/skills`。 */
+-    async create(input: { cwd?: string; format: SkillFormat; spec: unknown; body: string; overwrite?: boolean }) {
++    async create(
++      input: { cwd?: string; format: SkillFormat; spec: unknown; body: string; overwrite?: boolean },
++      request?: unknown,
++    ) {
++      const auth = await authorize(resolveConnection(), request, input.cwd);
++      if (!auth.ok) return { ok: false, errors: [auth.error] };
+       return createSkill({
+-        root: rootFor(input.cwd),
++        root: auth.skillsRootReal,
+         format: input.format,
+         spec: input.spec as never,
+         body: input.body,
+@@ -81,29 +261,65 @@ export function createService(config: { skillLibrary?: string } = {}) {
+       });
+     },
+     /** 更新 skill。 */
+-    async update(input: { cwd?: string; name: string; spec: unknown; body: string }) {
+-      return updateSkill({ root: rootFor(input.cwd), name: input.name, spec: input.spec as never, body: input.body });
++    async update(input: { cwd?: string; name: string; spec: unknown; body: string }, request?: unknown) {
++      const auth = await authorize(resolveConnection(), request, input.cwd);
++      if (!auth.ok) return { ok: false, errors: [auth.error] };
++      const entry = await guardEntryOf(auth.skillsRootReal, input.name);
++      if (!entry.ok) return { ok: false, errors: [entry.error] };
++      return updateSkill({
++        root: auth.skillsRootReal,
++        name: input.name,
++        format: entry.format,
++        spec: input.spec as never,
++        body: input.body,
++      });
+     },
+     /** 删除 skill。 */
+-    async remove(input: { cwd?: string; name: string }) {
+-      return removeSkill(rootFor(input.cwd), input.name);
++    async remove(input: { cwd?: string; name: string }, request?: unknown) {
++      const auth = await authorize(resolveConnection(), request, input.cwd);
++      if (!auth.ok) return { ok: false, errors: [auth.error] };
++      const entry = await guardEntryOf(auth.skillsRootReal, input.name);
++      if (!entry.ok) return { ok: false, errors: [entry.error] };
++      return removeSkill(auth.skillsRootReal, input.name, entry.format);
+     },
+     /** 一键启用/禁用 skill；只写 frontmatter 调用键，宿主原生生效。 */
+-    async setEnabled(input: { cwd?: string; name: string; enabled: boolean }) {
+-      return setSkillEnabled({ root: rootFor(input.cwd), name: input.name, enabled: input.enabled });
++    async setEnabled(input: { cwd?: string; name: string; enabled: boolean }, request?: unknown) {
++      const auth = await authorize(resolveConnection(), request, input.cwd);
++      if (!auth.ok) return { ok: false, errors: [auth.error] };
++      const entry = await guardEntryOf(auth.skillsRootReal, input.name);
++      if (!entry.ok) return { ok: false, errors: [entry.error] };
++      return setSkillEnabled({
++        root: auth.skillsRootReal,
++        name: input.name,
++        format: entry.format,
++        enabled: input.enabled,
++      });
+     },
+     /** 细粒度调节调用方式：模型/用户两个方向分别启用或禁用。 */
+-    async setInvocation(input: { cwd?: string; name: string; modelInvocable: boolean; userInvocable: boolean }) {
++    async setInvocation(
++      input: { cwd?: string; name: string; modelInvocable: boolean; userInvocable: boolean },
++      request?: unknown,
++    ) {
++      const auth = await authorize(resolveConnection(), request, input.cwd);
++      if (!auth.ok) return { ok: false, errors: [auth.error] };
++      const entry = await guardEntryOf(auth.skillsRootReal, input.name);
++      if (!entry.ok) return { ok: false, errors: [entry.error] };
+       return setSkillInvocation({
+-        root: rootFor(input.cwd),
++        root: auth.skillsRootReal,
+         name: input.name,
++        format: entry.format,
+         modelInvocable: input.modelInvocable,
+         userInvocable: input.userInvocable,
+       });
+     },
+     /** 读取 skill 详情。 */
+-    async read(input: { cwd?: string; name: string }) {
+-      return readSkillDetail(rootFor(input.cwd), input.name);
++    async read(input: { cwd?: string; name: string }, request?: unknown) {
++      const auth = await authorize(resolveConnection(), request, input.cwd);
++      if (!auth.ok) return { ok: false, errors: [auth.error] };
++      // 先确认条目真实目标在根内，再读——软链条目不能按名字读出去。
++      const entry = await guardEntryOf(auth.skillsRootReal, input.name);
++      if (!entry.ok) return { ok: false, errors: [entry.error] };
++      return readSkillDetail(auth.skillsRootReal, input.name, entry.format);
+     },
+     /** 技能库目录下的可安装条目（供安装对话框下拉框使用）。 */
+     async sources(): Promise<SkillLibraryView> {
+@@ -113,14 +329,19 @@ export function createService(config: { skillLibrary?: string } = {}) {
+      * 安装 skill：`entry` 从预置技能库选择，`url` 走 HTTP 下载
+      * （GitHub 仓库 / .zip / raw .md），`files` 走客户端上传落盘。
+      */
+-    async install(input: {
+-      cwd?: string;
+-      entry?: string;
+-      url?: string;
+-      files?: TransferFile[];
+-      overwrite?: boolean;
+-    }) {
+-      const root = rootFor(input.cwd);
++    async install(
++      input: {
++        cwd?: string;
++        entry?: string;
++        url?: string;
++        files?: TransferFile[];
++        overwrite?: boolean;
++      },
++      request?: unknown,
++    ) {
++      const auth = await authorize(resolveConnection(), request, input.cwd);
++      if (!auth.ok) return { ok: false, errors: [auth.error] };
++      const root = auth.skillsRootReal;
+       if (typeof input.entry === "string" && input.entry.length > 0) {
+         if (libraryDir === undefined) {
+           return { ok: false, errors: ["skill library is not configured (set skillLibrary or DSH_SKILL_LIBRARY)"] };
+@@ -139,13 +360,35 @@ export function createService(config: { skillLibrary?: string } = {}) {
+       }
+       return { ok: false, errors: ["install requires an entry, a url, or a files list"] };
+     },
+-    /** 导出 skill：给 `destDir` 复制到宿主目录；否则读成 base64 文件清单。 */
+-    async export(input: { cwd?: string; name: string; destDir?: string; overwrite?: boolean }) {
+-      const root = rootFor(input.cwd);
++    /**
++     * 导出 skill：给 `destDir` 复制到宿主目录；否则读成 base64 文件清单。
++     *
++     * `destDir` 是**第二个必须独立校验的路径**——`cwd` 合法不代表目标目录合法，
++     * 不校验它等于给了任意路径写 + 覆盖前 `rm -rf` 的入口。
++     */
++    async export(
++      input: { cwd?: string; name: string; destDir?: string; overwrite?: boolean },
++      request?: unknown,
++    ) {
++      const auth = await authorize(resolveConnection(), request, input.cwd);
++      if (!auth.ok) return { ok: false, errors: [auth.error] };
++      // 条目级校验：flat 导出会直接把链接目标的内容读出来，因此必须先
++      // 确认 `<name>.md` / `<name>/` 的真实目标仍在技能根内。
++      const entry = await guardEntryOf(auth.skillsRootReal, input.name);
++      if (!entry.ok) return { ok: false, errors: [entry.error] };
++      const root = auth.skillsRootReal;
+       if (typeof input.destDir === "string" && input.destDir.length > 0) {
+-        return exportToPath({ root, name: input.name, destDir: input.destDir, overwrite: input.overwrite });
++        const dest = await guardPath(input.destDir, auth.identity, { allowMissing: true });
++        if (!dest.ok) return { ok: false, errors: [denied(dest.denial)] };
++        return exportToPath({
++          root,
++          name: input.name,
++          destDir: dest.path,
++          format: entry.format,
++          overwrite: input.overwrite,
++        });
+       }
+-      return exportSkillFiles(root, input.name);
++      return exportSkillFiles(root, input.name, entry.format);
+     },
+   };
+ }
+@@ -173,3 +416,5 @@ function summaryView(input: {
+     ...(input.resourceDirectory !== undefined ? { resourceDirectory: input.resourceDirectory } : {}),
+   };
+ }
++
++export { WorkspaceDeniedError };
+diff --git a/src/skills/roots.ts b/src/skills/roots.ts
+index a46ff8d..363086d 100644
+--- a/src/skills/roots.ts
++++ b/src/skills/roots.ts
+@@ -4,6 +4,11 @@
+  * 目录布局与文件系统 provider（`dsh-skill-filesystem`）扫描的布局严格对齐：
+  * 项目级 skill 固定在 `<项目根>/.agents/skills`。
+  *
++ * `stopAt` 是**必传**的租户边界：它同时约束项目根的上溯范围（见
++ * `findProjectRoot`），保证返回的技能根不会落到调用者工作区之外。
++ * 本模块在宿主进程里以 operator 权限读写磁盘，不经过隔离会话，
++ * 因此这条边界是唯一的防线。
++ *
+  * @module dsh-workspace-skill-mcp/skills/roots
+  */
+ 
+@@ -12,7 +17,7 @@ import { join } from "node:path";
+ import { findProjectRoot } from "../shared/project-root.js";
+ 
+ /** 项目 skills 目录：`<项目根>/.agents/skills`。 */
+-export function projectSkillsDir(cwd: string, projectRootOverride?: string): string {
+-  const root = projectRootOverride ?? findProjectRoot(cwd);
++export function projectSkillsDir(cwd: string, options: { stopAt: string; projectRootOverride?: string }): string {
++  const root = options.projectRootOverride ?? findProjectRoot(cwd, { stopAt: options.stopAt });
+   return join(root, ".agents", "skills");
+ }
+diff --git a/src/skills/transfer.ts b/src/skills/transfer.ts
+index 70d361f..3c9a8de 100644
+--- a/src/skills/transfer.ts
++++ b/src/skills/transfer.ts
+@@ -16,7 +16,7 @@
+ import { cp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+ import { dirname, join } from "node:path";
+ 
+-import { deleteSkill, detectFormat, parseSkill, skillFilePath } from "./disk.js";
++import { detectFormat, parseSkill, prepareSkillTarget, skillFilePath } from "./disk.js";
+ import { isSkillName } from "./validate.js";
+ import type { SkillFormat } from "./types.js";
+ 
+@@ -87,8 +87,8 @@ export async function installFromPath(options: InstallFromPathOptions): Promise<
+     return { ok: false, errors: [`invalid skill name "${name}" in source frontmatter`] };
+   }
+ 
+-  const conflict = await resolveConflict(options.root, name, options.overwrite);
+-  if (conflict.errors !== undefined) return { ok: false, errors: conflict.errors, name, existed: true };
++  const conflict = await prepareSkillTarget(options.root, name, format, options.overwrite);
++  if (!conflict.ok) return { ok: false, errors: conflict.errors, name, existed: conflict.existed };
+ 
+   if (format === "directory") {
+     const targetDir = join(options.root, name);
+@@ -165,8 +165,8 @@ export async function installFromFiles(options: InstallFromFilesOptions): Promis
+     return { ok: false, errors: [`invalid skill name "${name}" in uploaded frontmatter`] };
+   }
+ 
+-  const conflict = await resolveConflict(options.root, name, options.overwrite);
+-  if (conflict.errors !== undefined) return { ok: false, errors: conflict.errors, name, existed: true };
++  const conflict = await prepareSkillTarget(options.root, name, format, options.overwrite);
++  if (!conflict.ok) return { ok: false, errors: conflict.errors, name, existed: conflict.existed };
+ 
+   // 落盘：flat 只写 skill 文件本身（文件名以权威名称为准）；directory 把
+   // 整个清单写进 `<root>/<name>/`。
+@@ -191,6 +191,8 @@ export interface ExportToPathOptions {
+   name: string;
+   /** 宿主上的目标目录（skill 以 `<name>.md` 或 `<name>/` 落在其内）。 */
+   destDir: string;
++  /** 调用方已校验的源布局；省略时重新探测。 */
++  format?: SkillFormat;
+   overwrite?: boolean;
+ }
+ 
+@@ -202,7 +204,7 @@ export async function exportToPath(options: ExportToPathOptions): Promise<Transf
+   if (!isSkillName(options.name)) {
+     return { ok: false, errors: [`invalid skill name "${options.name}"`] };
+   }
+-  const format = await detectFormat(options.root, options.name);
++  const format = options.format ?? await detectFormat(options.root, options.name);
+   if (format === undefined) return { ok: false, errors: [`skill "${options.name}" not found`] };
+ 
+   const target = format === "flat" ? join(options.destDir, `${options.name}.md`) : join(options.destDir, options.name);
+@@ -227,11 +229,15 @@ export async function exportToPath(options: ExportToPathOptions): Promise<Transf
+  * flat ⇒ 单文件清单；directory ⇒ 递归收集 `<root>/<name>/` 下所有文件
+  * （相对路径 posix 化）。
+  */
+-export async function exportSkillFiles(root: string, name: string): Promise<TransferResult> {
++export async function exportSkillFiles(
++  root: string,
++  name: string,
++  explicitFormat?: SkillFormat,
++): Promise<TransferResult> {
+   if (!isSkillName(name)) {
+     return { ok: false, errors: [`invalid skill name "${name}"`] };
+   }
+-  const format = await detectFormat(root, name);
++  const format = explicitFormat ?? await detectFormat(root, name);
+   if (format === undefined) return { ok: false, errors: [`skill "${name}" not found`] };
+ 
+   if (format === "flat") {
+@@ -260,18 +266,6 @@ async function collectFiles(baseDir: string, dir: string, out: TransferFile[]):
+   }
+ }
+ 
+-/**
+- * 安装前的冲突处理：目标根已有同名 skill 时，未要求覆盖 ⇒ 返回错误；
+- * 要求覆盖 ⇒ 先按旧布局删除（避免 flat/directory 两种形态残留并存）。
+- */
+-async function resolveConflict(root: string, name: string, overwrite: boolean | undefined): Promise<{ errors?: string[]; existed: boolean }> {
+-  const existing = await detectFormat(root, name);
+-  if (existing === undefined) return { existed: false };
+-  if (overwrite !== true) return { errors: [`skill "${name}" already exists`], existed: true };
+-  await deleteSkill(root, name, existing);
+-  return { existed: true };
+-}
+-
+ /** 上传相对路径的防穿越校验；合法返回 undefined，非法返回错误文案。 */
+ function validateRelativePath(path: unknown): string | undefined {
+   if (typeof path !== "string" || path.length === 0) return "file path must be a non-empty string";

@@ -64,6 +64,46 @@ export declare function deleteSkill(root: string, name: string, format: SkillFor
  * 都不存在则返回 undefined。
  */
 export declare function detectFormat(root: string, name: string): Promise<SkillFormat | undefined>;
+/** 对同名 flat/directory 两个候选条目的 lstat 检查结果。 */
+export interface SkillEntryInspection {
+    flatPath: string;
+    dirPath: string;
+    skillPath: string;
+    /** 任一候选路径存在（包括 broken symlink）。 */
+    exists: boolean;
+    /** flat、目录本体或 SKILL.md 任一是符号链接。 */
+    hasSymlink: boolean;
+    /** 存在无法安全覆盖的异常类型，例如 flat 路径是目录、SKILL.md 是目录。 */
+    unsupported: boolean;
+    /** 与 detectFormat 相同的选择口径，但只使用 lstat，不跟随链接。 */
+    format?: SkillFormat;
+}
+/**
+ * 检查一个技能名的全部候选路径。
+ *
+ * 不能只检查当前选中的布局：`<name>.md` 是普通目录时，flat 探测会失败并
+ * 转而选择 `<name>/SKILL.md`；若只看 flat 就提前放行，目录外链即可绕过。
+ */
+export declare function inspectSkillEntry(root: string, name: string): Promise<SkillEntryInspection>;
+export type PrepareTargetResult = {
+    ok: true;
+    existed: boolean;
+} | {
+    ok: false;
+    errors: string[];
+    existed: boolean;
+};
+/**
+ * create/install 共用的写前检查。
+ *
+ * `detectFormat` 只识别有效技能，会把“无 SKILL.md 的目录”和 broken symlink
+ * 当成不存在；直接写入就可能跟随这些链接。这里把**任何**同名条目都视为
+ * 占用，并拒绝所有 symlink。overwrite 时先删除经 lstat 确认的真实文件/目录，
+ * 从而也清掉旧目录里可能存在的资源软链。
+ */
+export declare function prepareSkillTarget(root: string, name: string, format: SkillFormat, overwrite: boolean | undefined, options?: {
+    rejectFormatChange?: boolean;
+}): Promise<PrepareTargetResult>;
 /**
  * 列出 directory 布局 skill 下的兄弟资源文件（排除 SKILL.md 本身）。
  * 目录缺失或不可读时返回空数组。

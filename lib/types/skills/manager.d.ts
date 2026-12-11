@@ -9,16 +9,35 @@
  * `skill` 工具 / `/name` 注入三条链路都原生读这两个键（文件 watcher 使改动
  * 下一步即生效），本插件不维护任何平行的禁用状态。
  *
+ * ## 多租户：每个入口都先过工作区归属校验
+ *
+ * 本服务运行在宿主进程内、以 operator 权限直接操作 `node:fs`，**不经过**
+ * 隔离会话，所以容器的每用户 uid 隔离在这里不起作用。`cwd` 是调用方提供的
+ * 普通 RPC 字段，前端下拉框的过滤只是渲染层约束，不能当作安全边界。
+ *
+ * 因此每个方法都先调用 {@link resolveIdentity} + {@link guardPath}：身份来自
+ * dsh-mu-sandbox 发布的 `connection.currentUser`，路径必须落在该身份自己的
+ * `<workspaceParent>/<用户名>` 内。拿不到身份即拒绝（fail closed）。
+ *
+ * 校验放在**这一层**而不是 `remote.ts` 的路由表里：所有入口和将来新增的
+ * endpoint 都必然经过这些方法，路由表的 switch 则容易漏。
+ *
  * @module dsh-workspace-skill-mcp/skills/manager
  */
 import type { TransferFile } from "./transfer.js";
 import type { SkillLibraryView } from "./library.js";
 import type { SkillFormat, SkillSummaryView } from "./types.js";
+import { WorkspaceDeniedError } from "../shared/workspace-guard.js";
 /** 构建 `ctx.capabilityPanel.skills` 服务。 */
 export declare function createService(config?: {
     skillLibrary?: string;
+    connection?: unknown;
+    getConnection?: () => unknown;
 }): {
-    list: (cwd?: string) => Promise<SkillSummaryView[]>;
+    list: (cwd?: string, request?: unknown) => Promise<SkillSummaryView[] | {
+        ok: false;
+        errors: string[];
+    }>;
     /** 创建 skill；目标根固定 `<项目根>/.agents/skills`。 */
     create(input: {
         cwd?: string;
@@ -26,19 +45,19 @@ export declare function createService(config?: {
         spec: unknown;
         body: string;
         overwrite?: boolean;
-    }): Promise<import("./crud.js").CreateResult>;
+    }, request?: unknown): Promise<import("./crud.js").CreateResult>;
     /** 更新 skill。 */
     update(input: {
         cwd?: string;
         name: string;
         spec: unknown;
         body: string;
-    }): Promise<import("./crud.js").CreateResult>;
+    }, request?: unknown): Promise<import("./crud.js").CreateResult>;
     /** 删除 skill。 */
     remove(input: {
         cwd?: string;
         name: string;
-    }): Promise<{
+    }, request?: unknown): Promise<{
         ok: boolean;
         errors?: string[];
     }>;
@@ -47,7 +66,7 @@ export declare function createService(config?: {
         cwd?: string;
         name: string;
         enabled: boolean;
-    }): Promise<{
+    }, request?: unknown): Promise<{
         ok: boolean;
         errors?: string[];
     }>;
@@ -57,7 +76,7 @@ export declare function createService(config?: {
         name: string;
         modelInvocable: boolean;
         userInvocable: boolean;
-    }): Promise<{
+    }, request?: unknown): Promise<{
         ok: boolean;
         errors?: string[];
     }>;
@@ -65,7 +84,7 @@ export declare function createService(config?: {
     read(input: {
         cwd?: string;
         name: string;
-    }): Promise<import("./crud.js").ReadResult>;
+    }, request?: unknown): Promise<import("./crud.js").ReadResult>;
     /** 技能库目录下的可安装条目（供安装对话框下拉框使用）。 */
     sources(): Promise<SkillLibraryView>;
     /**
@@ -78,12 +97,18 @@ export declare function createService(config?: {
         url?: string;
         files?: TransferFile[];
         overwrite?: boolean;
-    }): Promise<import("./transfer.js").TransferResult>;
-    /** 导出 skill：给 `destDir` 复制到宿主目录；否则读成 base64 文件清单。 */
+    }, request?: unknown): Promise<import("./transfer.js").TransferResult>;
+    /**
+     * 导出 skill：给 `destDir` 复制到宿主目录；否则读成 base64 文件清单。
+     *
+     * `destDir` 是**第二个必须独立校验的路径**——`cwd` 合法不代表目标目录合法，
+     * 不校验它等于给了任意路径写 + 覆盖前 `rm -rf` 的入口。
+     */
     export(input: {
         cwd?: string;
         name: string;
         destDir?: string;
         overwrite?: boolean;
-    }): Promise<import("./transfer.js").TransferResult>;
+    }, request?: unknown): Promise<import("./transfer.js").TransferResult>;
 };
+export { WorkspaceDeniedError };
